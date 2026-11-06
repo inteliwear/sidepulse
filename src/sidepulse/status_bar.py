@@ -98,6 +98,7 @@ from .audit import (
     export_status_audit_html,
     read_status_history_records,
 )
+from .collector import project_name
 from .device_writer import (
     DEFAULT_FILE_NAME,
     MOUNT_ROOT,
@@ -6355,12 +6356,8 @@ def project_name_from_cwd(cwd: str | None) -> str | None:
 
 
 @lru_cache(maxsize=512)
-def _cached_project_name(cwd: str, time_bucket: int) -> str:
-    path = Path(cwd)
-    for candidate in (path, *path.parents):
-        if (candidate / ".git").exists():
-            return candidate.name or str(candidate)
-    return path.name or cwd
+def _cached_project_name(cwd: str, time_bucket: int) -> str | None:
+    return project_name(cwd)
 
 
 def image_for_symbol(symbol: str, description: str):
