@@ -322,6 +322,11 @@ class ProgramState:
             herdr_pane = HERDR_SCOPE.fullmatch(scope)
             if herdr_pane and previous and not _same_pane_agent(previous, update):
                 previous = None
+            if (report.get('_hook_idle_reminder') is True and previous is not None
+                    and previous['status']['state'] == 'idle' and update['status']['state'] == 'blocked'):
+                # Resolve the stateless hook against this session's previous state under the lock.
+                update['status'] = validate_status({**update['status'], 'state': 'idle'})
+                update['context'] = {**update.get('context', {}), 'mode': 'idle_ready'}
             ignored = (report.get('unless_state') == 'done' and previous is not None
                        and previous['status']['state'] == 'done' and now - previous['updated_at'] <= 1200000)
             if previous and '_waiting_tool' in previous and report.get('_finished_tool'):

@@ -220,10 +220,10 @@ class AgentMonitor:
                 metadata_by_session,
                 metadata_by_status,
             )
-            status = status_from_event(record, metadata)
+            previous = statuses_by_key.get(record.status_key)
+            status = status_from_event(record, metadata, previous=previous)
             if status is not None:
                 track_pending_permissions(record, pending_permissions_by_key)
-                previous = statuses_by_key.get(status.agent_id)
                 if should_ignore_status_transition(
                     previous,
                     status,
@@ -434,12 +434,12 @@ class LiveAgentMonitor:
                 self.metadata_by_session,
                 self.metadata_by_status,
             )
-            status = status_from_event(record, metadata)
+            previous = self.statuses_by_key.get(record.status_key)
+            status = status_from_event(record, metadata, previous=previous)
             if status is None:
                 return
 
             track_pending_permissions(record, self.pending_permissions_by_key)
-            previous = self.statuses_by_key.get(status.agent_id)
             if should_ignore_status_transition(
                 previous,
                 status,
@@ -1073,10 +1073,27 @@ def provider_session_title(record: HookEvent) -> str | None:
     return None
 
 
-def status_from_event(record: HookEvent, metadata: StatusMetadata | None = None) -> AgentStatus | None:
+def is_implicit_idle_reminder(record: HookEvent, mode: AgentMode) -> bool:
+    return (
+        record.provider == "claude"
+        and record.event_name == "Notification"
+        and mode == AgentMode.WAITING_FOR_INPUT
+        and str(record.raw.get("notification_type", "")).strip().lower() == "idle_prompt"
+        and explicit_mode_for_record(record) is None
+    )
+
+
+def status_from_event(
+    record: HookEvent,
+    metadata: StatusMetadata | None = None,
+    *,
+    previous: AgentStatus | None = None,
+) -> AgentStatus | None:
     mode = mode_for_event(record)
     if mode is None:
         return None
+    if previous is not None and previous.mode == AgentMode.IDLE_READY and is_implicit_idle_reminder(record, mode):
+        mode = AgentMode.IDLE_READY
 
     metadata = metadata or StatusMetadata(cwd=project_dir_from_event(record))
     if should_ignore_record(record, metadata):
