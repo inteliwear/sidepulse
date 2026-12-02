@@ -14,6 +14,7 @@ class ProgramMonitor:
         from .settings import load_settings
 
         now = datetime.now(timezone.utc)
+        self.store.reconcile_claude_session_idle(now)
         timeout = load_settings().session_timeout_seconds
         rows = self.store.statuses(
             inactive_before_ms=(now.timestamp() - timeout) * 1000, include_closed=True,
