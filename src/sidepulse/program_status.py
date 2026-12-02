@@ -378,14 +378,14 @@ class ProgramState:
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
                 self._apply_update('local', update)
+                if suppressed:
+                    self._suppressed.add(scope)
+                self._revision += 1
                 # Commit the new owner set only after the visible update was accepted.
                 if pending:
                     self._hook_permissions[key] = pending
                 else:
                     self._hook_permissions.pop(key, None)
-                if suppressed:
-                    self._suppressed.add(scope)
-                self._revision += 1
             ack = {'ok': True, 'seq': self._sequences.get(key, 0), 'revision': self._revision}
             if receipt:
                 self._receipts[receipt] = (request, ack)
