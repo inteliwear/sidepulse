@@ -222,6 +222,28 @@ def _ignore_pane_update(previous: dict, update: dict) -> bool:
     return source == TERMINAL_EVENT and old_source not in {HERDR_EVENT, TERMINAL_EVENT}
 
 
+def _account_hook_permissions(previous: dict | None, update: dict, action: str | None) -> None:
+    # Keep the latest wait per owner on the local row. Clearing or evicting
+    # the row or reusing its pane starts the next occupant with no waits.
+    state = update['status']['state']
+    if state == 'clear' or action == 'end':
+        return
+    pending = previous.get('_hook_permissions', {}) if previous else {}
+    if action in {'wait', 'release'}:
+        pending = pending.copy()
+        record_id = update['status'].get('id', '')
+        owner = record_id.split('/')[1] if record_id.startswith('agents/') else ''
+        pending.pop(owner, None)
+        if action == 'wait' and state == 'blocked':
+            if len(pending) >= MAX_SESSIONS:
+                raise StatusError('Too many pending hook permission owners')
+            pending[owner] = (update['status'], update.get('context', {}))
+        elif pending and state in {'idle', 'working', 'done'}:
+            update['status'], update['context'] = next(reversed(pending.values()))
+    if pending:
+        update['_hook_permissions'] = pending
+
+
 def installation_publisher(path=None) -> str:
     """An installation identity survives hostname and network-interface changes."""
     from .settings import default_config_dir
@@ -278,6 +300,9 @@ class ProgramState:
         guard_kind = report.get('unless_kind')
         if 'unless_kind' in report and (not isinstance(guard_kind, str) or guard_kind not in KINDS):
             raise StatusError('Unknown blocked kind guard')
+        action = report.get('_hook_permission_action')
+        if action is not None and (not isinstance(action, str) or action not in {'wait', 'release', 'end'}):
+            raise StatusError('Unknown hook permission action')
         receipt = report.get('request_id')
         if receipt is not None:
             identifier(receipt, 'request_id')
@@ -344,6 +369,7 @@ class ProgramState:
                 sequence = report.get('seq', update['seq'])
                 if type(sequence) is not int or sequence != update['seq']:
                     raise StatusError('Sequence gap or duplicate; submit without seq locally')
+                _account_hook_permissions(previous, update, action)
                 if t3_scan and (previous is None or previous.get('_t3_scan')):
                     update['_t3_scan'] = True
                 wait = report.get('_tool_wait')
