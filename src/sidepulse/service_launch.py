@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from .providers import default_state_dir
 
 
 SERVICE_LABEL = "io.sidepulse.service"
+SERVICE_DISPLAY_NAME = "SidePulse Background Service"
 
 
 @dataclass(frozen=True)
@@ -23,10 +25,26 @@ class ServiceInstallResult:
 
 
 def service_command() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "service", "run"]
     return [sys.executable, "-m", "sidepulse", "service", "run"]
 
 
+def service_launcher_path() -> Path:
+    data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    return base / "sidepulse" / "service" / SERVICE_DISPLAY_NAME
+
+
+def build_service_launcher_script() -> str:
+    command = " ".join(shlex.quote(part) for part in service_command())
+    return f"#!/bin/sh\nexport PYTHONUNBUFFERED=1\nexec {command}\n"
+
+
 def install_service(*, start: bool = True, dry_run: bool = False) -> ServiceInstallResult:
+    if sys.platform == 'win32':
+        from .windows_service import install
+        return install(start=start, dry_run=dry_run)
     if sys.platform == "darwin":
         return install_launch_agent(start=start, dry_run=dry_run)
     if sys.platform.startswith("linux"):
@@ -37,9 +55,13 @@ def install_service(*, start: bool = True, dry_run: bool = False) -> ServiceInst
 def install_launch_agent(*, start: bool, dry_run: bool) -> ServiceInstallResult:
     path = Path.home() / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
     state = default_state_dir()
+    launcher = service_launcher_path()
+    launcher_data = build_service_launcher_script().encode()
     payload = {
         "Label": SERVICE_LABEL,
-        "ProgramArguments": service_command(),
+        # macOS names unbundled background items after the registered program.
+        # Register our launcher rather than the shared Python interpreter.
+        "ProgramArguments": [str(launcher)],
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": str(state / "service.out.log"),
@@ -54,12 +76,18 @@ def install_launch_agent(*, start: bool, dry_run: bool) -> ServiceInstallResult:
     }
     data = plistlib.dumps(payload, sort_keys=False)
     existing = path.read_bytes() if path.exists() else None
-    changed = existing != data
+    existing_launcher = launcher.read_bytes() if launcher.exists() else None
+    launcher_changed = existing_launcher != launcher_data or not os.access(launcher, os.X_OK)
+    changed = existing != data or launcher_changed
     if dry_run:
         return ServiceInstallResult(path, changed, False, "dry run")
     path.parent.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
-    if changed:
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    if launcher_changed:
+        launcher.write_bytes(launcher_data)
+        launcher.chmod(0o755)
+    if existing != data:
         path.write_bytes(data)
     started = False
     if start:
@@ -121,21 +149,60 @@ def install_systemd_user_service(*, start: bool, dry_run: bool) -> ServiceInstal
             False,
             reload_result.stderr.strip() or "systemd user manager unavailable",
         )
-    result = subprocess.run(
-        [systemctl, "--user", "enable", "--now", "sidepulse.service"],
+    enable_result = subprocess.run(
+        [systemctl, "--user", "enable", "sidepulse.service"],
         check=False,
         capture_output=True,
         text=True,
     )
-    return ServiceInstallResult(
-        path,
-        changed,
-        result.returncode == 0,
-        result.stderr.strip() if result.returncode else "",
+    # Restart rather than `enable --now`. An upgrade replaces the files the
+    # running service loaded at start, and `--now` leaves an already-running
+    # unit alone, so the old code would keep driving the LEDs until the next
+    # reboot. Restart starts a stopped unit and replaces a running one.
+    result = subprocess.run(
+        [systemctl, "--user", "restart", "sidepulse.service"],
+        check=False,
+        capture_output=True,
+        text=True,
     )
+    if result.returncode == 0:
+        return ServiceInstallResult(path, changed, True, "")
+    detail = result.stderr.strip() or enable_result.stderr.strip()
+    return ServiceInstallResult(path, changed, False, detail)
+
+
+def restart_service() -> ServiceInstallResult:
+    """Recover the installed service without registering the caller's Python/app."""
+    if sys.platform == 'win32':
+        from .windows_service import restart
+        return restart()
+    if sys.platform == 'darwin':
+        path = Path.home() / 'Library' / 'LaunchAgents' / f'{SERVICE_LABEL}.plist'
+        if not path.is_file():
+            return ServiceInstallResult(path, False, False, 'Service is not installed; run sidepulse setup')
+        domain = f'gui/{os.getuid()}'
+        result = subprocess.run(['launchctl', 'kickstart', '-k', f'{domain}/{SERVICE_LABEL}'],
+                                check=False, capture_output=True, text=True)
+        if result.returncode != 0:
+            # An installed plist may not be loaded, for example after a stop.
+            result = subprocess.run(['launchctl', 'bootstrap', domain, str(path)],
+                                    check=False, capture_output=True, text=True)
+        return ServiceInstallResult(path, False, result.returncode == 0, result.stderr.strip())
+    if sys.platform.startswith('linux'):
+        path = Path.home() / '.config' / 'systemd' / 'user' / 'sidepulse.service'
+        systemctl = shutil.which('systemctl')
+        if not path.is_file() or systemctl is None:
+            return ServiceInstallResult(path, False, False, 'Service is not installed or systemd is unavailable')
+        result = subprocess.run([systemctl, '--user', 'restart', 'sidepulse.service'],
+                                check=False, capture_output=True, text=True)
+        return ServiceInstallResult(path, False, result.returncode == 0, result.stderr.strip())
+    return ServiceInstallResult(Path(), False, False, 'unsupported platform')
 
 
 def stop_service() -> bool:
+    if sys.platform == 'win32':
+        from .windows_service import stop
+        return stop()
     if sys.platform == "darwin":
         path = Path.home() / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
         domain = f"gui/{subprocess.check_output(['id', '-u'], text=True).strip()}"
@@ -159,6 +226,9 @@ def stop_service() -> bool:
 
 
 def service_is_running() -> bool:
+    if sys.platform == 'win32':
+        from .windows_service import alive
+        return alive()
     if sys.platform == "darwin":
         domain = f"gui/{subprocess.check_output(['id', '-u'], text=True).strip()}"
         result = subprocess.run(

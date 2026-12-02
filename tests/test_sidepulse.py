@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+from hook_assertions import command_text, fail_open
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 test dependency.
+    import tomli as tomllib
+from sidepulse import daemon_runtime
+from sidepulse.service import SidePulseService
+
 import json
 import os
 import plistlib
@@ -9,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +49,7 @@ from sidepulse.collector import (
     SourceSpec,
     default_sources,
 )
-from sidepulse.cli import build_parser, visible_watch_statuses
+from sidepulse.cli import build_sidepulse_parser, visible_statuses
 from sidepulse.device_writer import (
     DeviceWriteError,
     default_mount_roots,
@@ -50,8 +59,9 @@ from sidepulse.device_writer import (
     write_led_program,
 )
 from sidepulse.hook import format_hook_payload, routed_hook_payload, write_hook_payload
-from sidepulse.ipc import HookEventServer, send_hook_event
+from sidepulse.ipc import UICommandServer, request_settings_window
 from sidepulse.install import (
+    InstallResult,
     hook_command,
     install_claude_hooks,
     install_codex_hooks,
@@ -61,7 +71,7 @@ from sidepulse.install import (
     uninstall_grok_hooks,
     update_codex_trusted_hashes,
 )
-from sidepulse.keep_awake import KeepAwakeController, status_file_for_target
+from sidepulse.keep_awake import KeepAwakeController
 from sidepulse.led_status import (
     AgentLedController,
     LedDisplayState,
@@ -76,20 +86,24 @@ from sidepulse.led_status import (
 )
 from sidepulse.lid_sleep import (
     ClosedLidAwakeController,
+    DisplaySleepRequestError,
     IOREG_SLEEP_DISABLED_COMMAND,
     MacSleepSnapshot,
     PMSET_ASSERTIONS_COMMAND,
     SleepHelperRequiredError,
     closed_lid_awake_should_hold,
+    external_display_is_active,
     parse_bool_ioreg_property,
     parse_pmset_assertions,
     read_mac_sleep_snapshot,
+    run_pmset_displaysleepnow,
     run_sudo_pmset_disablesleep,
     sleep_helper_sudoers_rule,
 )
 from sidepulse.models import AgentMode, AgentStatus, AggregateStatus
 from sidepulse.origin import ProcessInfo, origin_from_processes
 from sidepulse.providers import (
+    detect_codex_config_from_text,
     detect_grok_config,
     default_log_path,
     default_state_dir,
@@ -139,11 +153,17 @@ from sidepulse.settings import (
     AGENT_ANIMATION_KITT_RED,
     AGENT_ANIMATION_LID_CLOSED,
     AGENT_ANIMATION_LID_OPEN,
+    AGENT_ANIMATION_NEON_ATTENTION,
+    AGENT_ANIMATION_NEON_COMPLETE,
+    AGENT_ANIMATION_NEON_IDLE,
+    AGENT_ANIMATION_NEON_LID_OPEN,
+    AGENT_ANIMATION_NEON_ROLL,
     AGENT_ANIMATION_NIGHT_RIDER,
     AGENT_ANIMATION_IMMEDIATE_OFF,
     AGENT_ANIMATION_SLOW_OFF,
     AGENT_ANIMATION_PROFILE_CYAN,
     AGENT_ANIMATION_PROFILE_EMBER,
+    AGENT_ANIMATION_PROFILE_NEON,
     AGENT_ANIMATION_PROFILE_PURPLE,
     AGENT_ANIMATION_PURPLE_ATTENTION,
     AGENT_ANIMATION_PURPLE_COMPLETE,
@@ -155,9 +175,8 @@ from sidepulse.settings import (
     CLOSED_LID_AWAKE_AGENTS,
     CLOSED_LID_AWAKE_ALWAYS,
     CLOSED_LID_AWAKE_NEVER,
-    DEFAULT_IDLE_TIMEOUT_SECONDS,
     DEFAULT_HISTORY_TIMEFRAME_SECONDS,
-    DEFAULT_RECENT_SESSION_RETENTION_SECONDS,
+    DEFAULT_SESSION_TIMEOUT_SECONDS,
     HISTORY_TIMEFRAME_24H_SECONDS,
     HISTORY_TIMEFRAME_48H_SECONDS,
     LID_ANIMATION_CLOSED,
@@ -576,83 +595,37 @@ class AgentMonitorTests(unittest.TestCase):
                     path=blocking_file / "status-history.jsonl",
                 )
 
-    def test_hook_event_server_receives_socket_message(self) -> None:
+    @unittest.skipIf(os.name == 'nt', 'macOS/POSIX desktop launcher or UI socket')
+    def test_ui_socket_only_handles_ui_commands(self) -> None:
+        import socket
         with tempfile.TemporaryDirectory() as tmp:
-            received: list[tuple[str, dict]] = []
-            server = HookEventServer(
-                lambda provider, line: received.append((provider, line)),
-                socket_path=Path(tmp) / "events.sock",
-            )
+            opened = []
+            server = UICommandServer(socket_path=Path(tmp) / "events.sock", on_open_settings=lambda: opened.append(True))
             try:
                 server.start()
-                sent = send_hook_event(
-                    "codex",
-                    {
-                        "logged_at": "2026-06-20T06:00:00Z",
-                        "event": {
-                            "hook_event_name": "Stop",
-                            "session_id": "codex-session",
-                            "last_assistant_message": "Done.",
-                        },
-                    },
-                    socket_path=server.socket_path,
-                    timeout=0.5,
-                )
-
-                deadline = time.time() + 1
-                while sent and not received and time.time() < deadline:
-                    time.sleep(0.01)
-
-                self.assertTrue(sent)
-                self.assertTrue(received)
-                self.assertEqual(received[0][0], "codex")
-                self.assertEqual(
-                    received[0][1]["event"]["hook_event_name"],
-                    "Stop",
-                )
+                self.assertTrue(request_settings_window(socket_path=server.socket_path))
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.connect(str(server.socket_path))
+                    client.sendall(b'{"provider":"claude","line":{"hook_event_name":"Stop"}}')
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(16), b'')
+                self.assertEqual(opened, [True])
             finally:
                 server.stop()
 
-    def test_hook_event_reaches_app_when_xdg_state_home_differs(self) -> None:
-        """A shell hook must still find an app that resolved another state dir.
-
-        The LaunchAgent plist forwards only PATH and PYTHONUNBUFFERED, so the app never
-        sees XDG_STATE_HOME and binds under ~/.local/state. A hook started from the user's
-        shell does see it. Before candidate probing the send failed silently.
-        """
-        # An AF_UNIX path is capped near 104 bytes and the macOS default temp dir is long,
-        # so root this fixture somewhere short.
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    @unittest.skipIf(os.name == 'nt', 'macOS/POSIX desktop launcher or UI socket')
+    def test_ui_command_reaches_app_when_xdg_state_home_differs(self) -> None:
+        with tempfile.TemporaryDirectory(dir=None if os.name == 'nt' else '/tmp') as tmp:
             home = Path(tmp) / "home"
             app_dir = home / ".local" / "state" / "sidepulse" / "agent-monitor"
             app_dir.mkdir(parents=True)
-
-            received: list[tuple[str, dict]] = []
-            server = HookEventServer(
-                lambda provider, line: received.append((provider, line)),
-                socket_path=app_dir / "events.sock",
-            )
+            opened = []
+            server = UICommandServer(socket_path=app_dir / "events.sock", on_open_settings=lambda: opened.append(True))
             try:
                 server.start()
-                environment = {
-                    "HOME": str(home),
-                    "XDG_STATE_HOME": str(Path(tmp) / "xdg"),
-                }
-                with patch.dict(os.environ, environment):
-                    sent = send_hook_event(
-                        "claude",
-                        {"hook_event_name": "Stop", "session_id": "claude-session"},
-                        timeout=0.5,
-                    )
-
-                deadline = time.time() + 1
-                while sent and not received and time.time() < deadline:
-                    time.sleep(0.01)
-
-                self.assertTrue(sent)
-                self.assertTrue(received)
-                self.assertEqual(received[0][0], "claude")
-                self.assertEqual(received[0][1]["hook_event_name"], "Stop")
+                with patch.dict(os.environ, {"HOME": str(home), "XDG_STATE_HOME": str(Path(tmp) / "xdg")}):
+                    self.assertTrue(request_settings_window())
+                self.assertEqual(opened, [True])
             finally:
                 server.stop()
 
@@ -694,6 +667,39 @@ class AgentMonitorTests(unittest.TestCase):
             )
             self.assertEqual(reloaded.snapshot().aggregate.mode, AgentMode.TOOL_RUNNING)
             self.assertEqual(reloaded.snapshot().statuses[0].origin, "Codex UI")
+
+    def test_codex_interrupt_clears_active_status_and_permissions(self) -> None:
+        for active_event in ("UserPromptSubmit", "PreToolUse", "PermissionRequest"):
+            with self.subTest(active_event=active_event), tempfile.TemporaryDirectory() as tmp:
+                latest = Path(tmp) / "latest.json"
+                monitor = LiveAgentMonitor(latest_state_path=latest)
+
+                def ingest(event_name):
+                    record = parse_log_line("codex", json.dumps({
+                        "logged_at": datetime.now(timezone.utc).isoformat(),
+                        "event": {
+                            "hook_event_name": event_name,
+                            "session_id": "interrupted-session",
+                            "turn_id": "interrupted-turn",
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "sleep 100"},
+                        },
+                    }))
+                    self.assertIsNotNone(record)
+                    monitor.ingest_record(record)
+
+                ingest(active_event)
+                self.assertEqual(monitor.snapshot().aggregate.active_count, 1)
+                ingest("Interrupt")
+                self.assertEqual(monitor.snapshot().aggregate.active_count, 0)
+                self.assertEqual(monitor.pending_permissions_by_key, {})
+                status = monitor.statuses_by_key["codex:session:interrupted-session"]
+                self.assertEqual(status.mode, AgentMode.IDLE_READY)
+                self.assertEqual(status.event_name, "Interrupt")
+                reloaded = LiveAgentMonitor(latest_state_path=latest)
+                self.assertEqual(reloaded.snapshot().aggregate.active_count, 0)
+                ingest("UserPromptSubmit")
+                self.assertEqual(monitor.snapshot().aggregate.mode, AgentMode.WORKING)
 
     def test_live_sidepulse_recovers_stop_missed_during_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1116,6 +1122,7 @@ class AgentMonitorTests(unittest.TestCase):
             0.0,
         )
 
+    @patch("sidepulse.session_actions.vscode_url_available", new=lambda url: True)
     def test_status_bar_session_row_has_inline_options(self) -> None:
         try:
             from sidepulse import status_bar
@@ -1186,6 +1193,7 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertNotIn("Claude in VS Code", title)
         self.assertNotEqual(title, "Working  Claude in VS Code  functions")
 
+    @patch("sidepulse.session_actions.vscode_url_available", new=lambda url: True)
     def test_status_bar_session_row_shows_origin_when_known(self) -> None:
         try:
             from sidepulse import status_bar
@@ -1478,7 +1486,7 @@ class AgentMonitorTests(unittest.TestCase):
 
         statuses = status_bar.recent_statuses(
             snapshot,
-            AgentMonitorSettings(recent_session_retention_seconds=48 * 60 * 60),
+            AgentMonitorSettings(session_timeout_seconds=48 * 60 * 60),
         )
 
         self.assertEqual(len(statuses), 10)
@@ -1488,9 +1496,16 @@ class AgentMonitorTests(unittest.TestCase):
 
         shorter = status_bar.recent_statuses(
             snapshot,
-            AgentMonitorSettings(recent_session_retention_seconds=2.5 * 60 * 60),
+            AgentMonitorSettings(session_timeout_seconds=2.5 * 60 * 60),
         )
         self.assertEqual([status.session_id for status in shorter], ["done-1", "done-2"])
+
+        # A Done row can still affect LEDs within its 20-minute window.
+        recent_done = replace(stale_done[0], updated_at=now - timedelta(minutes=15), stale=False)
+        recent_snapshot = replace(snapshot, statuses=(recent_done,), stale_statuses=())
+        self.assertEqual(status_bar.recent_statuses(
+            recent_snapshot, AgentMonitorSettings(session_timeout_seconds=10 * 60),
+        ), [])
 
     def test_codex_session_options_are_codex_specific(self) -> None:
         try:
@@ -1600,7 +1615,8 @@ class AgentMonitorTests(unittest.TestCase):
             brightness=128,
         )
 
-        item = status_bar.build_device_menu_item(device, SimpleNamespace())
+        target = SimpleNamespace(firmware_status={}, firmware_messages={}, firmware_upgrade_root=None)
+        item = status_bar.build_device_menu_item(device, target)
         submenu = item.submenu()
         titles = [
             submenu.itemAtIndex_(index).title()
@@ -1628,7 +1644,7 @@ class AgentMonitorTests(unittest.TestCase):
             display=LED_DISPLAY_CUSTOM,
             brightness=128,
         )
-        custom_item = status_bar.build_device_menu_item(custom_device, SimpleNamespace())
+        custom_item = status_bar.build_device_menu_item(custom_device, target)
         custom_submenu = custom_item.submenu()
         by_title = {
             custom_submenu.itemAtIndex_(index).title(): custom_submenu.itemAtIndex_(index)
@@ -1771,7 +1787,30 @@ class AgentMonitorTests(unittest.TestCase):
 
         self.assertEqual(calls, [None])
 
-    def test_status_bar_syncs_agent_status_to_linked_phone_once(self) -> None:
+    def test_tray_reads_cached_daemon_battery_without_polling(self) -> None:
+        try:
+            from sidepulse import status_bar
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+        target = SimpleNamespace(monitor=SimpleNamespace(runtime={'battery': {'percent': 55}}, outputs_enabled=True))
+        with patch('sidepulse.daemon_runtime.read_battery_snapshot') as read:
+            first = status_bar.StatusBarController.read_battery_snapshot(target)
+            second = status_bar.StatusBarController.read_battery_snapshot(target)
+        read.assert_not_called()
+        self.assertEqual(first.percent, 55)
+        self.assertEqual(first, second)
+
+    def test_daemon_power_change_sets_battery_preview_without_ui(self) -> None:
+        service = SidePulseService()
+        runtime = service.runtime
+        runtime.settings = AgentMonitorSettings().with_battery_power_change_preview(enabled=True)
+        runtime.last_power_connected = False
+        with patch('sidepulse.daemon_runtime.time.monotonic', return_value=100):
+            runtime.update_battery_power_preview(BatterySnapshot(percent=55, is_plugged=True))
+        self.assertGreater(service.battery_preview_until, 100)
+        self.assertTrue(runtime.last_power_connected)
+
+    def test_status_bar_never_sends_agent_colors_to_linked_phone(self) -> None:
         try:
             from sidepulse import status_bar
         except SystemExit as exc:
@@ -1799,7 +1838,7 @@ class AgentMonitorTests(unittest.TestCase):
             active_led_display_kind_for_device=lambda item, battery: item.display,
         )
 
-        with patch("sidepulse.status_bar.send_ios_program", return_value="OK") as send:
+        with patch("sidepulse.status_bar.send_ios_program", return_value="OK") as send, patch("sidepulse.status_bar.daemon_command", return_value={'ok':True,'output_errors':{}}):
             status_bar.StatusBarController.sync_leds_now(
                 fake,
                 AgentMode.WORKING,
@@ -1813,11 +1852,9 @@ class AgentMonitorTests(unittest.TestCase):
                 status_bar.LED_DISPLAY_AGENT,
             )
 
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[0], link)
-        self.assertIn("source", send.call_args.kwargs["data"])
+        send.assert_not_called()
 
-    def test_status_bar_syncs_battery_level_to_linked_phone(self) -> None:
+    def test_status_bar_never_sends_battery_colors_to_linked_phone(self) -> None:
         try:
             from sidepulse import status_bar
         except SystemExit as exc:
@@ -1846,7 +1883,7 @@ class AgentMonitorTests(unittest.TestCase):
             active_led_display_kind_for_device=lambda item, battery: item.display,
         )
 
-        with patch("sidepulse.status_bar.send_ios_program", return_value="OK") as send:
+        with patch("sidepulse.status_bar.send_ios_program", return_value="OK") as send, patch("sidepulse.status_bar.daemon_command", return_value={'ok':True,'output_errors':{}}):
             status_bar.StatusBarController.sync_leds_now(
                 fake,
                 AgentMode.IDLE_READY,
@@ -1854,14 +1891,7 @@ class AgentMonitorTests(unittest.TestCase):
                 status_bar.LED_DISPLAY_BATTERY,
             )
 
-        self.assertEqual(
-            send.call_args.args[1],
-            status_bar.program_for_battery(snapshot, led_count=8, brightness=255),
-        )
-        self.assertEqual(
-            send.call_args.kwargs["data"]["source"]["battery"]["level"],
-            57,
-        )
+        send.assert_not_called()
 
     def test_status_bar_sync_skips_custom_device_display(self) -> None:
         try:
@@ -1886,23 +1916,13 @@ class AgentMonitorTests(unittest.TestCase):
             last_led_display_kind_by_device={},
             reset_led_controllers_for_device=lambda device_id: None,
             active_led_display_kind_for_device=lambda _device, _battery: LED_DISPLAY_CUSTOM,
-            agent_controller_for_device=lambda _device: self.fail("agent LEDs should not sync"),
-            battery_controller_for_device=lambda _device: self.fail("battery LEDs should not sync"),
         )
 
-        status_bar.StatusBarController.sync_leds_now(
-            fake,
-            AgentMode.WORKING,
-            None,
-            LED_DISPLAY_CUSTOM,
-        )
-
+        with patch('sidepulse.status_bar.daemon_command',return_value={'ok':True,'output_errors':{}}) as command:
+            status_bar.StatusBarController.sync_leds_now(fake,AgentMode.WORKING,None,LED_DISPLAY_CUSTOM)
+        command.assert_not_called()
         self.assertIsNone(fake.last_led_error)
-        self.assertNotIn(device.device_id, fake.device_errors)
-        self.assertEqual(
-            fake.last_led_display_kind_by_device[device.device_id],
-            LED_DISPLAY_CUSTOM,
-        )
+        self.assertEqual(fake.device_errors,{})
 
     def test_status_bar_manual_device_display_clears_leds(self) -> None:
         try:
@@ -1973,7 +1993,7 @@ class AgentMonitorTests(unittest.TestCase):
             last_led_error=None,
         )
 
-        with patch("sidepulse.status_bar.send_ios_program", return_value="OK") as send:
+        with patch("sidepulse.status_bar.send_ios_program", return_value="OK") as send, patch("sidepulse.status_bar.daemon_command", return_value={'ok':True,'output_errors':{}}):
             error = status_bar.StatusBarController.clear_manual_device_display(fake, device)
 
         self.assertIsNone(error)
@@ -2039,7 +2059,7 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertNotIn("Keep Awake With Lid Closed", titles)
         self.assertNotIn("Strong Sleep Override...", titles)
         self.assertNotIn("Sleep Helper Missing", titles)
-        self.assertIn("Setup...", titles)
+        self.assertNotIn("Setup...", titles)
 
     def test_lid_animation_program_uses_device_brightness(self) -> None:
         try:
@@ -2053,37 +2073,26 @@ class AgentMonitorTests(unittest.TestCase):
         validate_led_text(program)
         self.assertTrue(program.startswith("brightness 128\n"))
 
-    def test_lid_animation_restore_forces_led_resync(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
-        calls: list[tuple[str, object]] = []
-        fake = SimpleNamespace(
-            led_animation_token=42,
-            led_animation_until_monotonic=100.0,
-            last_snapshot=SimpleNamespace(
-                aggregate=SimpleNamespace(mode=AgentMode.WORKING),
-            ),
-            last_battery_snapshot=object(),
-            reset_led_controllers_for_display_change=lambda: calls.append(("reset", None)),
-            active_led_display_kind=lambda snapshot: "agent",
-            sync_leds=lambda mode, snapshot, display: calls.append(
-                ("sync", (mode, snapshot, display))
-            ),
-            refresh_=lambda sender: calls.append(("refresh", sender)),
-        )
-
-        status_bar.restore_led_display(fake, "41")
-        self.assertEqual(calls, [])
-        self.assertEqual(fake.led_animation_until_monotonic, 100.0)
-
-        status_bar.restore_led_display(fake, "42")
-        self.assertEqual(fake.led_animation_until_monotonic, 0.0)
-        self.assertEqual(calls[0], ("reset", None))
-        self.assertEqual(calls[1][0], "sync")
-        self.assertEqual(calls[1][1][0], AgentMode.WORKING)
+    def test_daemon_preview_restore_forces_led_resync(self) -> None:
+        service = SidePulseService()
+        service.program_state.submit({'v':1, 'type':'program_status', 'scope':'session',
+            'status':{'state':'working'}})
+        target = Path('/test/LEDS.LED')
+        from sidepulse.device_writer import DeviceCandidate
+        service.runtime.devices = [DeviceCandidate(target.parent,target,'dot')]
+        with patch('sidepulse.daemon_runtime.discover_devices', return_value=[DeviceCandidate(target.parent,target,'dot')]), patch('sidepulse.service.load_settings',return_value=AgentMonitorSettings()), patch('sidepulse.service.write_led_program',return_value=target) as write:
+            with patch('sidepulse.service.time.monotonic',return_value=100):
+                service.sync_outputs()
+                service.handle_command({'v':1,'type':'write_led','program':'#FF0000',
+                    'target':str(target),'hold_seconds':3})
+            with patch('sidepulse.service.time.monotonic',return_value=102):
+                service.sync_outputs()
+                self.assertEqual(write.call_count,2)
+            with patch('sidepulse.service.time.monotonic',return_value=104):
+                service.sync_outputs()
+                self.assertEqual(write.call_count,3)
+            # Automatic mode is rewritten even though it equals the pre-preview value.
+            self.assertEqual(write.call_args_list[0].args[0],write.call_args_list[2].args[0])
 
     def test_status_bar_settings_window_has_lid_animation_controls(self) -> None:
         try:
@@ -2102,7 +2111,10 @@ class AgentMonitorTests(unittest.TestCase):
             if hasattr(view, "numberOfTabViewItems")
         ]
         self.assertEqual(len(tab_views), 1)
-        self.assertEqual(tab_views[0].numberOfTabViewItems(), 6)
+        self.assertEqual(
+            [str(item.label()) for item in tab_views[0].tabViewItems()],
+            ["Agents", "Animations", "Dark Hours", "Advanced", "History", "Diagnostics"],
+        )
         animations_tab = next(
             tab_views[0].tabViewItemAtIndex_(index)
             for index in range(tab_views[0].numberOfTabViewItems())
@@ -2165,8 +2177,9 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertIn("status_history_chart", target.settings_fields)
         self.assertIn("session_terminal", target.settings_fields)
         self.assertIn("custom_terminal_path", target.settings_fields)
-        self.assertIn("recent_session_retention_hours", target.settings_fields)
-        self.assertIn("idle_timeout_minutes", target.settings_fields)
+        self.assertIn("session_timeout_minutes", target.settings_fields)
+        self.assertNotIn("recent_session_retention_hours", target.settings_fields)
+        self.assertNotIn("idle_timeout_minutes", target.settings_fields)
         self.assertIn("sleep_prevention_min_battery_percent", target.settings_fields)
         self.assertIn("status_history_timeframe", target.settings_fields)
         self.assertIn("agent_animation_lid_closed", target.settings_fields)
@@ -2227,7 +2240,47 @@ class AgentMonitorTests(unittest.TestCase):
             ],
         )
 
-    def test_status_bar_show_agent_animation_on_device_writes_and_restores(self) -> None:
+    def test_status_bar_timers_run_while_menu_tracks_input(self) -> None:
+        try:
+            from sidepulse import status_bar
+        except SystemExit as exc:
+            self.skipTest(str(exc))
+
+        timer = object()
+        modes = []
+        run_loop = SimpleNamespace(
+            addTimer_forMode_=lambda added_timer, mode: modes.append(
+                (added_timer, mode)
+            )
+        )
+        with (
+            patch(
+                "sidepulse.status_bar.NSTimer",
+                SimpleNamespace(
+                    scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_=(
+                        lambda *args: timer
+                    )
+                ),
+            ),
+            patch(
+                "sidepulse.status_bar.NSRunLoop",
+                SimpleNamespace(mainRunLoop=lambda: run_loop),
+            ),
+        ):
+            self.assertIs(
+                status_bar.schedule_status_bar_timer(1, object(), "pollLid:"),
+                timer,
+            )
+
+        self.assertEqual(
+            modes,
+            [
+                (timer, status_bar.NSRunLoopCommonModes),
+                (timer, status_bar.NSEventTrackingRunLoopMode),
+            ],
+        )
+
+    def test_status_bar_device_preview_delegates_restoration_to_daemon(self) -> None:
         try:
             from sidepulse import status_bar
         except SystemExit as exc:
@@ -2253,22 +2306,30 @@ class AgentMonitorTests(unittest.TestCase):
                 )
             )
 
-            with patch("sidepulse.status_bar.time.sleep"):
-                status_bar.StatusBarController.show_agent_animation_on_device_worker(
-                    fake,
-                    AgentMode.WORKING,
-                    AGENT_ANIMATION_KITT,
-                    "",
-                    [device],
-                    17,
-                )
+            from sidepulse.program_transport import ProgramServer
+            from sidepulse.service import SidePulseService
+            service = SidePulseService()
+            server = ProgramServer(service.program_state, Path(tmp) / "status.sock",
+                                   on_command=service.handle_command)
+            server.start()
+            try:
+                with patch("sidepulse.status_bar.time.sleep"), patch(
+                    "sidepulse.program_transport.status_socket_path", return_value=server.path
+                ):
+                    status_bar.StatusBarController.show_agent_animation_on_device_worker(
+                        fake,
+                        AgentMode.WORKING,
+                        AGENT_ANIMATION_KITT,
+                        "",
+                        [device],
+                    )
+                self.assertGreater(service.manual_pause_until, time.monotonic())
+            finally:
+                server.stop()
 
             program = (root / "LEDS.LED").read_text()
             self.assertIn("7:#00E5FF 320ms pulse 595ms", program)
-            self.assertEqual(
-                restore_calls,
-                [("restoreLedDisplay:", "17", False)],
-            )
+            self.assertEqual(restore_calls, [])
 
     def test_status_history_status_text_is_compact(self) -> None:
         try:
@@ -2397,35 +2458,18 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertEqual(status_bar.nice_history_max([31]), 45.0)
         self.assertEqual(status_bar.nice_history_max([96]), 100.0)
 
-    def test_status_bar_monitor_uses_idle_timeout_setting(self) -> None:
+    def test_status_bar_uses_daemon_monitor(self) -> None:
         try:
             from sidepulse import status_bar
         except SystemExit as exc:
             self.skipTest(str(exc))
 
-        with tempfile.TemporaryDirectory() as tmp:
-            recovery_source = SourceSpec("codex", Path(tmp) / "codex.jsonl")
-            fake = SimpleNamespace(
-                settings=AgentMonitorSettings(idle_timeout_seconds=1234)
-            )
-            with (
-                patch(
-                    "sidepulse.status_bar.default_event_socket_path",
-                    return_value=Path(tmp) / "events.sock",
-                ),
-                patch(
-                    "sidepulse.status_bar.default_latest_state_path",
-                    return_value=Path(tmp) / "latest.json",
-                ),
-                patch(
-                    "sidepulse.status_bar.default_sources",
-                    return_value=(recovery_source,),
-                ),
-            ):
-                monitor = status_bar.StatusBarController.build_monitor(fake)
-
-        self.assertEqual(monitor.stale_after_seconds, 1234)
-        self.assertEqual(monitor.recovery_sources, (recovery_source,))
+        from sidepulse.program_presentation import DaemonMonitor
+        fake = SimpleNamespace(settings=AgentMonitorSettings(session_timeout_seconds=1234))
+        monitor = status_bar.StatusBarController.build_monitor(fake)
+        self.assertIsInstance(monitor, DaemonMonitor)
+        self.assertFalse(hasattr(fake, 'program_state'))
+        self.assertFalse(hasattr(fake, 'program_store'))
 
     def test_status_bar_setup_window_has_first_launch_controls(self) -> None:
         try:
@@ -3238,10 +3282,17 @@ class AgentMonitorTests(unittest.TestCase):
             self.assertIn("hooks = true", text)
             self.assertIn('[hooks.state]', text)
             self.assertIn('source = "keep-me"', text)
-            self.assertIn("hook_entry.py", text)
-            self.assertIn("--provider codex", text)
-            self.assertIn(str(log), text)
+            commands = [command_text(hook['command'])
+                        for hook in tomllib.loads(text)['hooks']['PreToolUse'][0]['hooks']]
+            self.assertTrue(any('hook_entry.py' in command for command in commands))
+            self.assertTrue(any('--provider codex' in command for command in commands))
+            self.assertIn(log, detect_codex_config_from_text(config, text).log_paths)
             self.assertNotIn("echo old", text)
+            self.assertIn("[[hooks.Interrupt]]", text)
+            self.assertIn("timeout = 3", text.split("[[hooks.Interrupt.hooks]]")[1])
+            self.assertIn("Interrupt", detect_codex_config_from_text(config, text).hook_events)
+            install_codex_hooks(log_path=log, config_path=config, python_executable="python3")
+            self.assertEqual(config.read_text().count("[[hooks.Interrupt]]"), 1)
 
     def test_codex_installer_refreshes_managed_hook_trust_hashes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3264,8 +3315,90 @@ class AgentMonitorTests(unittest.TestCase):
 
             self.assertTrue(result.changed)
             text = config.read_text()
-            self.assertIn(f'[hooks.state."{key}"]', text)
+            self.assertEqual(tomllib.loads(text)["hooks"]["state"][key]["trusted_hash"], "sha256:new-current-hash")
             self.assertIn('trusted_hash = "sha256:new-current-hash"', text)
+
+    def test_codex_reinstall_preserves_quoted_trust_keys_and_other_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            log = Path(tmp) / "codex.jsonl"
+            key = f"{config}:session_start:1:0"
+            other = f"{config}:session_start:0:0"
+            original = (
+                "[[hooks.SessionStart]]\nmatcher = 'startup'\n"
+                "[[hooks.SessionStart.hooks]]\ntype = 'command'\ncommand = 'echo hello'\n"
+                "[hooks.state]\n"
+                f"[hooks.state.'{other}']\ntrusted_hash = 'keep'\n"
+                f"[hooks.state.'{key}'] # SidePulse\ntrusted_hash = 'old' # keep comment\n"
+            )
+            config.write_text(original)
+            with (
+                patch("sidepulse.install.should_refresh_codex_hook_trust", return_value=True),
+                patch("sidepulse.install.resolve_codex_hook_hashes", return_value={key: "sha256:new"}),
+            ):
+                first = install_codex_hooks(log, config)
+                installed = config.read_text()
+                second = install_codex_hooks(log, config)
+
+            hooks = tomllib.loads(installed)["hooks"]
+            self.assertEqual(hooks["state"], {other: {"trusted_hash": "keep"}, key: {"trusted_hash": "sha256:new"}})
+            self.assertEqual(len(hooks["SessionStart"]), 2)
+            self.assertEqual(hooks["SessionStart"][0]["hooks"][0]["command"], "echo hello")
+            self.assertIn(f"[hooks.state.'{key}'] # SidePulse", installed)
+            self.assertIn("# keep comment", installed)
+            self.assertEqual(first.backup_path.read_text(), original)
+            self.assertFalse(second.changed)
+            self.assertEqual(config.read_text(), installed)
+
+    def test_codex_setup_recovers_legacy_duplicate_trust_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            log = Path(tmp) / "codex.jsonl"
+            key = f"{config}:stop:0:0"
+            config.write_text(f"[hooks.state.'{key}']\ntrusted_hash = 'old'\n")
+            install_codex_hooks(log, config)
+            distinct = f"{config}:interrupt:0:0"
+            digest = "sha256:" + "a" * 64
+            damaged = config.read_text() + (
+                f"\n[hooks.state.{json.dumps(key)}]\ntrusted_hash = '{digest}'\n"
+                f'\n[hooks.state.{json.dumps(distinct)}]\ntrusted_hash = "{digest}"\n\n'
+            )
+            config.write_text(damaged)
+            with self.assertRaises(tomllib.TOMLDecodeError):
+                tomllib.loads(damaged)
+            with (
+                patch("sidepulse.install.should_refresh_codex_hook_trust", return_value=True),
+                patch("sidepulse.install.resolve_codex_hook_hashes", return_value={key: "sha256:verified"}),
+            ):
+                result = install_codex_hooks(log, config)
+            self.assertEqual(result.backup_path.read_text(), damaged)
+            state = tomllib.loads(config.read_text())["hooks"]["state"]
+            self.assertEqual(state[key]["trusted_hash"], "sha256:verified")
+            self.assertEqual(state[distinct]["trusted_hash"], digest)
+
+    def test_codex_setup_leaves_unrelated_invalid_config_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            invalid = "[features]\nhooks = true\n[features]\nhooks = false\n"
+            config.write_text(invalid)
+            with self.assertRaisesRegex(ValueError, "config.toml"):
+                install_codex_hooks(Path(tmp) / "codex.jsonl", config)
+            self.assertEqual(config.read_text(), invalid)
+
+    def test_codex_setup_validates_trust_changes_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            log = Path(tmp) / "codex.jsonl"
+            install_codex_hooks(log, config)
+            original = config.read_bytes()
+            with (
+                patch("sidepulse.install.should_refresh_codex_hook_trust", return_value=True),
+                patch("sidepulse.install.resolve_codex_hook_hashes", return_value={"key": "sha256:new"}),
+                patch("sidepulse.install.update_codex_trusted_hashes", return_value="[invalid"),
+                self.assertRaises(ValueError),
+            ):
+                install_codex_hooks(log, config)
+            self.assertEqual(config.read_bytes(), original)
 
     def test_update_codex_trusted_hashes_preserves_other_state(self) -> None:
         text = "\n".join(
@@ -3337,7 +3470,7 @@ class AgentMonitorTests(unittest.TestCase):
                 for hook in entry["hooks"]
             ]
             self.assertIn("echo keep >> /tmp/other.log", commands)
-            self.assertTrue(any("hook_entry.py" in command for command in commands))
+            self.assertTrue(any("hook_entry.py" in command_text(command) for command in commands))
             self.assertFalse(any(command.startswith("jq -c") for command in commands))
             self.assertEqual(data["permissions"]["allow"], ["Bash(date)"])
 
@@ -3385,7 +3518,7 @@ class AgentMonitorTests(unittest.TestCase):
                 for hook in entry["hooks"]
             ]
             self.assertIn("echo keep >> /tmp/other.log", pre_tool_commands)
-            self.assertTrue(any("--provider grok" in command for command in pre_tool_commands))
+            self.assertTrue(any("--provider grok" in command_text(command) for command in pre_tool_commands))
             self.assertFalse(any(command.startswith("jq -c") for command in pre_tool_commands))
             self.assertIn("matcher", data["hooks"]["PreToolUse"][-1])
             self.assertNotIn("matcher", data["hooks"]["SessionStart"][-1])
@@ -3623,56 +3756,22 @@ class AgentMonitorTests(unittest.TestCase):
             self.assertIn("PreToolUse", detected.hook_events)
             self.assertIn(log, detected.log_paths)
 
-    def test_sidepulse_sidepulse_command_shape(self) -> None:
-        parser = build_parser(prog="sidepulse agent-monitor")
-
-        install = parser.parse_args(["install"])
-        live = parser.parse_args(["live", "--recent-seconds", "120"])
-        leds = parser.parse_args(["leds", "--once", "--dry-run"])
-        uninstall = parser.parse_args(["uninstall"])
-        status_bar = parser.parse_args(["status-bar"])
-        status_bar_foreground = parser.parse_args(["status-bar", "--foreground"])
-        grok_install = parser.parse_args(["install", "grok"])
-        grok_hook_log = parser.parse_args(["hook-log", "--provider", "grok", "--log", "/tmp/grok.jsonl"])
-
-        self.assertEqual(install.provider, "all")
-        self.assertEqual(grok_install.provider, "grok")
-        self.assertEqual(live.command, "live")
-        self.assertEqual(live.recent_seconds, 120)
-        self.assertEqual(leds.command, "leds")
-        self.assertTrue(leds.once)
-        self.assertTrue(leds.dry_run)
-        self.assertEqual(uninstall.provider, "all")
-        self.assertEqual(status_bar.command, "status-bar")
-        self.assertFalse(status_bar.foreground)
-        self.assertFalse(status_bar.uninstall)
-        self.assertTrue(status_bar_foreground.foreground)
-        self.assertEqual(grok_hook_log.provider, "grok")
-        self.assertIn("sidepulse agent-monitor", parser.format_usage())
-
-    def test_sidepulse_entrypoint_dispatches_to_sidepulse(self) -> None:
-        with patch.object(cli_module, "main", return_value=17) as main:
-            result = cli_module.sidepulse_main(["agent-monitor", "live"])
-
-        self.assertEqual(result, 17)
-        main.assert_called_once_with(["live"], prog="sidepulse agent-monitor")
-
-    def test_sidepulse_battery_command_shape(self) -> None:
-        parser = cli_module.build_sidepulse_parser()
-
-        status = parser.parse_args(["battery", "status", "--json"])
-        leds = parser.parse_args(["battery", "leds", "--once", "--dry-run", "--full-watts", "140"])
-        configure = parser.parse_args(["battery", "configure", "--display", "battery"])
-
-        self.assertEqual(status.command, "battery")
-        self.assertEqual(status.battery_command, "status")
-        self.assertTrue(status.json)
-        self.assertEqual(leds.battery_command, "leds")
-        self.assertTrue(leds.once)
-        self.assertTrue(leds.dry_run)
-        self.assertEqual(leds.full_watts, "140")
-        self.assertEqual(configure.battery_command, "configure")
-        self.assertEqual(configure.display, "battery")
+    def test_sidepulse_session_command_shape(self) -> None:
+        parser = build_sidepulse_parser()
+        self.assertEqual(parser.parse_args(["setup"]).provider, "all")
+        self.assertEqual(parser.parse_args(["setup", "grok"]).provider, "grok")
+        self.assertTrue(parser.parse_args(["setup", "--uninstall"]).uninstall)
+        for command in ("status", "live"):
+            args = parser.parse_args([command, "--all", "--json", "--no-color"])
+            self.assertEqual(args.command, command)
+            self.assertTrue(args.all)
+            self.assertTrue(args.json)
+            self.assertTrue(args.no_color)
+        live = parser.parse_args(["live", "--interval", "2", "--once"])
+        self.assertEqual(live.interval, 2)
+        self.assertTrue(live.once)
+        hook = parser.parse_args(["hook-log", "--provider", "grok", "--log", "/tmp/grok.jsonl"])
+        self.assertEqual(hook.provider, "grok")
 
     def test_sidepulse_status_bar_root_command_shape(self) -> None:
         parser = cli_module.build_sidepulse_parser()
@@ -3872,6 +3971,13 @@ class AgentMonitorTests(unittest.TestCase):
             changed=True,
             backup_path=None,
         )
+        opencode_result = SimpleNamespace(
+            provider="opencode",
+            config_path=Path("/tmp/sidepulse.ts"),
+            log_path=None,
+            changed=True,
+            backup_path=None,
+        )
         launch_result = SimpleNamespace(
             plist_path=Path("/tmp/io.sidepulse.agentstatus.plist"),
             changed=True,
@@ -3893,14 +3999,13 @@ class AgentMonitorTests(unittest.TestCase):
             started=True,
             detail="",
         )
-        relay_config = SimpleNamespace(
-            receiver_channel="receiver-code",
-            server="https://bridge.sidepulse.io",
-        )
 
         with (
             patch.object(cli_module.sys, "platform", "darwin"),
-            patch.object(cli_module, "ensure_receiver_config", return_value=relay_config),
+            patch("sidepulse.herdr.executable_path", return_value="/test/herdr"),
+            patch("sidepulse.herdr.configure_plugin", return_value="Herdr plugin installed") as herdr,
+            patch.object(cli_module, "ensure_receiver_config") as configure_receiver,
+            patch.object(cli_module, "relay_link_command") as link_command,
             patch("sidepulse.service_launch.install_service", return_value=service_result) as service,
             patch.object(cli_module, "install_codex_hooks", return_value=codex_result) as codex,
             patch.object(cli_module, "install_claude_hooks", return_value=claude_result) as claude,
@@ -3911,6 +4016,19 @@ class AgentMonitorTests(unittest.TestCase):
             ) as cursor,
             patch.object(cli_module, "install_grok_hooks", return_value=grok_result) as grok,
             patch.object(cli_module, "install_junie_hooks", return_value=junie_result) as junie,
+            patch.object(
+                cli_module, "configure_antigravity_hooks",
+                return_value=InstallResult("antigravity", Path("/tmp/hooks.json"), None, True),
+            ) as antigravity,
+            patch.object(
+                cli_module,
+                "install_opencode_plugin",
+                return_value=opencode_result,
+            ) as opencode,
+            patch.object(
+                cli_module, "configure_t3code_monitoring",
+                return_value=InstallResult("t3code", Path("/tmp/settings.json"), None, True),
+            ) as t3code,
             patch(
                 "sidepulse.sd_eject_guard_launch.install_sd_eject_guard",
                 return_value=guard_result,
@@ -3928,9 +4046,36 @@ class AgentMonitorTests(unittest.TestCase):
         cursor.assert_called_once()
         grok.assert_called_once()
         junie.assert_called_once()
+        antigravity.assert_called_once()
+        opencode.assert_called_once_with(dry_run=False)
+        t3code.assert_called_once_with(True, dry_run=False)
+        herdr.assert_called_once_with(uninstall=False, dry_run=False)
         guard.assert_called_once_with(scope="auto", dry_run=False)
         launch.assert_called_once_with(start=True)
         service.assert_called_once_with(start=True, dry_run=False)
+        configure_receiver.assert_not_called()
+        link_command.assert_not_called()
+
+    def test_sidepulse_setup_installs_only_selected_agent_hooks(self) -> None:
+        args = cli_module.build_sidepulse_parser().parse_args(
+            ["setup", "--agent", "codex", "--agent", "cursor", "--agent", "codex"]
+        )
+        results = {"codex": object(), "cursor": object()}
+
+        with (
+            patch.object(cli_module, "install_codex_hooks", return_value=results["codex"]) as codex,
+            patch.object(cli_module, "install_cursor_hooks", return_value=results["cursor"]) as cursor,
+            patch.object(cli_module, "install_claude_hooks") as claude,
+            patch.object(cli_module, "install_grok_hooks") as grok,
+            patch.object(cli_module, "install_junie_hooks") as junie,
+        ):
+            self.assertEqual(cli_module.install_hook_results(args), list(results.values()))
+
+        codex.assert_called_once()
+        cursor.assert_called_once()
+        claude.assert_not_called()
+        grok.assert_not_called()
+        junie.assert_not_called()
 
     def test_sidepulse_setup_no_status_bar_still_installs_guard(self) -> None:
         parser = cli_module.build_sidepulse_parser()
@@ -3958,14 +4103,10 @@ class AgentMonitorTests(unittest.TestCase):
             started=True,
             detail="",
         )
-        relay_config = SimpleNamespace(
-            receiver_channel="receiver-code",
-            server="https://bridge.sidepulse.io",
-        )
 
         with (
             patch.object(cli_module.sys, "platform", "darwin"),
-            patch.object(cli_module, "ensure_receiver_config", return_value=relay_config),
+            patch("sidepulse.herdr.executable_path", return_value=None),
             patch("sidepulse.service_launch.install_service", return_value=service_result),
             patch.object(cli_module, "install_hook_results", return_value=[hook_result]),
             patch(
@@ -3979,6 +4120,28 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertEqual(result, 0)
         guard.assert_called_once_with(scope="user", dry_run=False)
         launch.assert_not_called()
+
+    def test_sidepulse_setup_can_skip_all_optional_components(self) -> None:
+        args = cli_module.build_sidepulse_parser().parse_args(
+            ["setup", "--no-agent-monitor", "--no-sd-eject-guard", "--no-status-bar"]
+        )
+        service_result = SimpleNamespace(
+            path=Path("/tmp/io.sidepulse.service.plist"), started=True, detail=""
+        )
+
+        with (
+            patch.object(cli_module.sys, "platform", "darwin"),
+            patch.object(cli_module, "install_hook_results") as hooks,
+            patch("sidepulse.service_launch.install_service", return_value=service_result) as service,
+            patch("sidepulse.sd_eject_guard_launch.install_sd_eject_guard") as guard,
+            patch("sidepulse.status_bar_launch.install_launch_agent") as status_bar,
+        ):
+            self.assertEqual(cli_module.cmd_sidepulse_setup(args), 0)
+
+        service.assert_called_once_with(start=True, dry_run=False)
+        hooks.assert_not_called()
+        guard.assert_not_called()
+        status_bar.assert_not_called()
 
     def test_sidepulse_setup_is_cli_only_on_linux(self) -> None:
         parser = cli_module.build_sidepulse_parser()
@@ -3999,6 +4162,7 @@ class AgentMonitorTests(unittest.TestCase):
 
         with (
             patch.object(cli_module.sys, "platform", "linux"),
+            patch("sidepulse.herdr.executable_path", return_value=None),
             patch.object(cli_module, "install_hook_results", return_value=[hook_result]),
             patch("sidepulse.service_launch.install_service", return_value=service_result) as service,
             patch("sidepulse.sd_eject_guard_launch.install_sd_eject_guard") as guard,
@@ -4027,6 +4191,32 @@ class AgentMonitorTests(unittest.TestCase):
 
             self.assertEqual(target, device / "LEDS.LED")
             self.assertEqual(target.read_text(), "off\n#FF00FF pulse")
+
+    def test_sidepulse_write_syncs_program_to_the_device(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            device = Path(tmp) / "SidePulsePro"
+            device.mkdir()
+            synced: list[int] = []
+
+            with patch("sidepulse.device_writer.os.fsync", synced.append):
+                target = write_led_program("off", device_path=device)
+
+            self.assertEqual(target.read_text(), "off")
+            # The file itself, plus the directory entry for the new file.
+            self.assertEqual(len(synced), 1 if os.name == "nt" else 2)
+
+    def test_sidepulse_write_survives_a_filesystem_that_cannot_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            device = Path(tmp) / "SidePulsePro"
+            device.mkdir()
+
+            def refuse(fd: int) -> None:
+                raise OSError("sync not supported")
+
+            with patch("sidepulse.device_writer.os.fsync", refuse):
+                target = write_led_program("off", device_path=device)
+
+            self.assertEqual(target.read_text(), "off")
 
     def test_sidepulse_write_uses_leds_led_even_when_old_file_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4080,7 +4270,7 @@ class AgentMonitorTests(unittest.TestCase):
             with patch(
                 "sidepulse.device_writer.default_mount_roots",
                 return_value=(first, second),
-            ):
+            ), patch("sidepulse.usb_discovery.dots", return_value=()):
                 candidates = discover_devices()
 
         self.assertEqual([candidate.root for candidate in candidates], [device])
@@ -4304,6 +4494,42 @@ class AgentMonitorTests(unittest.TestCase):
             "#FF00FF 220ms ease",
             builtin_animation_program(AGENT_ANIMATION_PURPLE_LID_OPEN, 8),
         )
+        self.assertEqual(
+            builtin_animation_file_name(AGENT_ANIMATION_NEON_IDLE, 2),
+            "neon-idle-2.LED",
+        )
+        self.assertIn(
+            "1:#280066 2:#0E3CC0 3:#00E5FF 4:#00E5FF 5:#0E3CC0 6:#280066 4.6s pulse",
+            builtin_animation_program(AGENT_ANIMATION_NEON_IDLE, 8),
+        )
+        self.assertIn(
+            "0:#00F5FF 760ms pulse 0ms; 1:#FF00CC 760ms pulse 260ms",
+            builtin_animation_program(AGENT_ANIMATION_NEON_ROLL, 2),
+        )
+        self.assertIn(
+            "7:#FF1A8C 760ms pulse 665ms",
+            builtin_animation_program(AGENT_ANIMATION_NEON_ROLL, 8),
+        )
+        self.assertIn(
+            "#FF006E 1.6s pulse",
+            builtin_animation_program(AGENT_ANIMATION_NEON_ATTENTION, 8),
+        )
+        self.assertEqual(
+            builtin_animation_file_name(AGENT_ANIMATION_NEON_COMPLETE, 2),
+            "neon-complete-2.LED",
+        )
+        self.assertEqual(
+            builtin_animation_file_name(AGENT_ANIMATION_NEON_COMPLETE, 8),
+            "neon-complete-8.LED",
+        )
+        self.assertIn(
+            "0:#2680FF 1:#00C8FF 2:#00F0D4 3:#00FF9D 4:#00FF9D 5:#00F0D4 6:#00C8FF 7:#2680FF 480ms cosine",
+            builtin_animation_program(AGENT_ANIMATION_NEON_COMPLETE, 8),
+        )
+        self.assertIn(
+            "#00FF9D 220ms ease",
+            builtin_animation_program(AGENT_ANIMATION_NEON_LID_OPEN, 8),
+        )
 
     def test_color_profiles_use_the_exact_cyan_animation_shapes(self) -> None:
         def without_colors(program: str) -> str:
@@ -4334,25 +4560,29 @@ class AgentMonitorTests(unittest.TestCase):
                 AGENT_ANIMATION_CYAN_ROLL,
                 AGENT_ANIMATION_EMBER_TIDE,
                 AGENT_ANIMATION_PURPLE_TIDE,
+                AGENT_ANIMATION_NEON_ROLL,
             ),
             (
                 AGENT_ANIMATION_AMBER_PULSE,
                 AGENT_ANIMATION_EMBER_ATTENTION,
                 AGENT_ANIMATION_PURPLE_ATTENTION,
+                AGENT_ANIMATION_NEON_ATTENTION,
             ),
             (
                 AGENT_ANIMATION_CYAN_COMPLETE,
                 AGENT_ANIMATION_EMBER_COMPLETE,
                 AGENT_ANIMATION_PURPLE_COMPLETE,
+                None,
             ),
             (
                 AGENT_ANIMATION_LID_OPEN,
                 AGENT_ANIMATION_EMBER_LID_OPEN,
                 AGENT_ANIMATION_PURPLE_LID_OPEN,
+                AGENT_ANIMATION_NEON_LID_OPEN,
             ),
         )
         for led_count in (2, 8):
-            for cyan_id, ember_id, purple_id in corresponding_animations:
+            for cyan_id, ember_id, purple_id, neon_id in corresponding_animations:
                 cyan_shape = without_colors(
                     builtin_animation_program(cyan_id, led_count)
                 )
@@ -4370,6 +4600,14 @@ class AgentMonitorTests(unittest.TestCase):
                         ),
                         cyan_shape,
                     )
+                if neon_id is not None:
+                    with self.subTest(profile="Neon", animation=cyan_id, leds=led_count):
+                        self.assertEqual(
+                            without_colors(
+                                builtin_animation_program(neon_id, led_count)
+                            ),
+                            cyan_shape,
+                        )
 
     def test_idle_profiles_use_a_symmetric_center_bright_gradient(self) -> None:
         for animation_id in (
@@ -4388,6 +4626,25 @@ class AgentMonitorTests(unittest.TestCase):
                 outer_peak = max(bytes.fromhex(colors[0][1:]))
                 center_peak = max(bytes.fromhex(colors[1][1:]))
                 self.assertLess(outer_peak, center_peak)
+
+        neon_idle_lines = [
+            line
+            for line in builtin_animation_program(AGENT_ANIMATION_NEON_IDLE, 8).splitlines()
+            if "#" in line
+        ]
+        self.assertEqual(len(neon_idle_lines), 2)
+        for phase, line in enumerate(neon_idle_lines, start=1):
+            with self.subTest(animation=AGENT_ANIMATION_NEON_IDLE, phase=phase):
+                colors = re.findall(r"#[0-9A-Fa-f]{6}", line)
+                self.assertEqual(len(colors), 6)
+                self.assertEqual(colors[0], colors[5])
+                self.assertEqual(colors[1], colors[4])
+                self.assertEqual(colors[2], colors[3])
+                outer_peak = max(bytes.fromhex(colors[0][1:]))
+                mid_peak = max(bytes.fromhex(colors[1][1:]))
+                center_peak = max(bytes.fromhex(colors[2][1:]))
+                self.assertLess(outer_peak, mid_peak)
+                self.assertLess(mid_peak, center_peak)
 
     def test_purple_profile_uses_ff00ff_for_every_colored_animation(self) -> None:
         purple_animations = (
@@ -4447,6 +4704,90 @@ class AgentMonitorTests(unittest.TestCase):
             "off 2s\n"
             "2:#972310 3:#F23819 4:#F23819 5:#972310 2s ease\n"
             "repeat",
+        )
+
+    def test_neon_profile_uses_electric_neon_palette_and_valid_programs(self) -> None:
+        neon_animations = (
+            AGENT_ANIMATION_NEON_IDLE,
+            AGENT_ANIMATION_NEON_ROLL,
+            AGENT_ANIMATION_NEON_ATTENTION,
+            AGENT_ANIMATION_NEON_COMPLETE,
+            AGENT_ANIMATION_NEON_LID_OPEN,
+        )
+        for led_count in (2, 8):
+            for animation_id in neon_animations:
+                with self.subTest(animation=animation_id, leds=led_count):
+                    program = program_for_agent_mode(
+                        AgentMode.WORKING,
+                        led_count=led_count,
+                        animation_style=animation_id,
+                    )
+                    validate_led_text(program)
+                    self.assertLessEqual(len(program.encode("utf-8")), 512)
+        self.assertEqual(
+            re.findall(
+                r"#[0-9A-Fa-f]{6}",
+                builtin_animation_program(AGENT_ANIMATION_NEON_ROLL, 8),
+            ),
+            [
+                "#00F5FF",
+                "#00C2FF",
+                "#2680FF",
+                "#5B42FF",
+                "#9B1CFF",
+                "#D400FF",
+                "#FF00CC",
+                "#FF1A8C",
+            ],
+        )
+        self.assertEqual(
+            builtin_animation_program(AGENT_ANIMATION_NEON_IDLE, 2),
+            "brightness 80\n"
+            "off 700ms cosine\n"
+            "0:#00E5FF 1:#0E3CC0 4.6s pulse\n"
+            "off 700ms cosine\n"
+            "0:#4818C0 1:#E000FF 4.6s pulse\n"
+            "repeat",
+        )
+        self.assertEqual(
+            builtin_animation_program(AGENT_ANIMATION_NEON_IDLE, 8),
+            "brightness 80\n"
+            "off 700ms cosine\n"
+            "1:#280066 2:#0E3CC0 3:#00E5FF 4:#00E5FF 5:#0E3CC0 6:#280066 4.6s pulse\n"
+            "off 700ms cosine\n"
+            "1:#003472 2:#4818C0 3:#E000FF 4:#E000FF 5:#4818C0 6:#003472 4.6s pulse\n"
+            "repeat",
+        )
+        self.assertEqual(
+            builtin_animation_program(AGENT_ANIMATION_NEON_COMPLETE, 2),
+            "brightness 160\n"
+            "#00FF9D 220ms cosine\n"
+            "0:#00FF9D 1:#00C8FF 480ms cosine\n"
+            "0:#00FF9D 1.2s none",
+        )
+        self.assertEqual(
+            builtin_animation_program(AGENT_ANIMATION_NEON_COMPLETE, 8),
+            "brightness 160\n"
+            "3:#00FF9D 4:#00FF9D 160ms cosine; 2:#00FF9D 5:#00FF9D 160ms cosine 70ms\n"
+            "1:#00FF9D 6:#00FF9D 160ms cosine; 0:#00FF9D 7:#00FF9D 160ms cosine 70ms\n"
+            "0:#2680FF 1:#00C8FF 2:#00F0D4 3:#00FF9D 4:#00FF9D 5:#00F0D4 6:#00C8FF 7:#2680FF 480ms cosine\n"
+            "0:#2680FF 1.2s none",
+        )
+        self.assertTrue(
+            program_for_agent_mode(
+                AgentMode.IDLE_READY,
+                led_count=8,
+                brightness=128,
+                animation_style=AGENT_ANIMATION_NEON_IDLE,
+            ).startswith("brightness 40\n")
+        )
+        self.assertTrue(
+            program_for_agent_mode(
+                AgentMode.COMPLETED,
+                led_count=8,
+                brightness=128,
+                animation_style=AGENT_ANIMATION_NEON_COMPLETE,
+            ).startswith("brightness 80\n")
         )
 
     def test_core_state_transitions_and_lid_close_outside_in_program(self) -> None:
@@ -4574,6 +4915,17 @@ class AgentMonitorTests(unittest.TestCase):
             self.assertTrue(repaired.changed)
             self.assertEqual(target.read_text(), first.program)
 
+    def test_agent_led_controller_checks_program_with_uncached_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            device = Path(tmp) / "SidePulsePro"
+            device.mkdir()
+            controller = AgentLedController(device_path=device)
+            first = controller.sync_mode(AgentMode.COMPLETED)
+            with patch("sidepulse.led_status.read_status_bytes", return_value=first.program.encode()) as read:
+                second = controller.sync_mode(AgentMode.COMPLETED)
+            self.assertFalse(second.changed)
+            read.assert_called_once_with(device / "LEDS.LED", max_bytes=512)
+
     def test_agent_led_controller_tracks_mode_and_animation_choice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             device = Path(tmp) / "SidePulsePro"
@@ -4658,8 +5010,9 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertIn(f"3:{BATTERY_CHARGING_MINT} 360ms ease", lines[0])
         self.assertIn("4:#000000 360ms ease", lines[0])
         self.assertEqual(lines[1], f"4:{BATTERY_CHARGING_MINT} 790ms pulse")
-        self.assertEqual(len(lines), 2)
-        self.assertNotIn("repeat", program)
+        self.assertEqual(lines[2], "4:#000000 800ms none")
+        self.assertEqual(lines[3], "repeat")
+        self.assertEqual(len(lines), 4)
         self.assertNotIn("\noff", program)
 
     def test_unplugged_battery_program_eases_to_static_level(self) -> None:
@@ -4707,10 +5060,26 @@ class AgentMonitorTests(unittest.TestCase):
 
         validate_led_text(program)
         self.assertIn(f"6:{BATTERY_CHARGING_MINT} 1400ms pulse", program)
-        self.assertNotIn("repeat", program)
+        self.assertTrue(program.endswith("repeat"))
         self.assertNotIn("none", program)
 
-    def test_battery_led_controller_animates_charging_on_cadence(self) -> None:
+    def test_plugged_but_not_charging_uses_static_battery_display(self) -> None:
+        snapshot = BatterySnapshot(
+            percent=80,
+            is_plugged=True,
+            is_charging=False,
+            adapter_watts=140,
+            full_charge_watts=140,
+        )
+
+        program = program_for_battery(snapshot, led_count=8)
+
+        validate_led_text(program)
+        self.assertNotIn("pulse", program)
+        self.assertNotIn("repeat", program)
+        self.assertIn("0:#00FF66 360ms ease", program)
+
+    def test_battery_led_controller_only_rewrites_when_program_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             device = Path(tmp) / "SidePulsePro"
             device.mkdir()
@@ -4722,6 +5091,13 @@ class AgentMonitorTests(unittest.TestCase):
                 adapter_watts=70,
                 full_charge_watts=140,
             )
+            faster_snapshot = BatterySnapshot(
+                percent=50,
+                is_plugged=True,
+                is_charging=True,
+                adapter_watts=96,
+                full_charge_watts=140,
+            )
 
             with patch(
                 "sidepulse.battery.time.monotonic",
@@ -4729,7 +5105,7 @@ class AgentMonitorTests(unittest.TestCase):
             ):
                 first = controller.sync_snapshot(snapshot)
                 second = controller.sync_snapshot(snapshot)
-                third = controller.sync_snapshot(snapshot)
+                third = controller.sync_snapshot(faster_snapshot)
 
             self.assertTrue(first.changed)
             self.assertFalse(second.changed)
@@ -4798,32 +5174,6 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertEqual(len(processes), 1)
         self.assertTrue(processes[0].terminated)
 
-    def test_keep_awake_touches_keepalive_file_once_per_interval(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            device = Path(tmp) / "SidePulsePro"
-            device.mkdir()
-            status_path = device / "keepalive"
-            reads: list[Path] = []
-
-            controller = KeepAwakeController(
-                status_read_seconds=60,
-                status_reader=lambda path: reads.append(path),
-                status_read_async=False,
-            )
-
-            self.assertEqual(status_file_for_target(device / "LEDS.LED"), status_path)
-            self.assertEqual(status_file_for_target(device / "STATUS.TXT"), status_path)
-            self.assertEqual(
-                controller.poke_status_file(device / "LEDS.LED", now=0),
-                status_path,
-            )
-            self.assertIsNone(controller.poke_status_file(device / "LEDS.LED", now=30))
-            self.assertEqual(
-                controller.poke_status_file(device / "LEDS.LED", now=61),
-                status_path,
-            )
-            self.assertEqual(reads, [status_path, status_path])
-
     def test_closed_lid_awake_policy_decisions(self) -> None:
         self.assertFalse(
             closed_lid_awake_should_hold(CLOSED_LID_AWAKE_NEVER, agents_active=True)
@@ -4839,41 +5189,36 @@ class AgentMonitorTests(unittest.TestCase):
         )
 
     def test_lid_close_holds_final_led_state_only_when_sleep_is_allowed(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
         self.assertTrue(
-            status_bar.lid_closed_led_state_should_hold(
+            daemon_runtime.lid_closed_led_state_should_hold(
                 lid_closed=True,
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
                 agents_active=False,
             )
         )
         self.assertFalse(
-            status_bar.lid_closed_led_state_should_hold(
+            daemon_runtime.lid_closed_led_state_should_hold(
                 lid_closed=True,
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
                 agents_active=True,
             )
         )
         self.assertFalse(
-            status_bar.lid_closed_led_state_should_hold(
+            daemon_runtime.lid_closed_led_state_should_hold(
                 lid_closed=False,
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
                 agents_active=False,
             )
         )
         self.assertFalse(
-            status_bar.lid_closed_led_state_should_hold(
+            daemon_runtime.lid_closed_led_state_should_hold(
                 lid_closed=True,
                 sleep_prevention_policy=SLEEP_PREVENTION_ALWAYS,
                 agents_active=False,
             )
         )
         self.assertTrue(
-            status_bar.lid_closed_led_state_should_hold(
+            daemon_runtime.lid_closed_led_state_should_hold(
                 lid_closed=True,
                 sleep_prevention_policy=SLEEP_PREVENTION_ALWAYS,
                 agents_active=False,
@@ -4881,14 +5226,14 @@ class AgentMonitorTests(unittest.TestCase):
             )
         )
         self.assertTrue(
-            status_bar.lid_closed_led_state_should_hold(
+            daemon_runtime.lid_closed_led_state_should_hold(
                 lid_closed=True,
                 sleep_prevention_policy=SLEEP_PREVENTION_NEVER,
                 agents_active=True,
             )
         )
         self.assertFalse(
-            status_bar.lid_closed_led_state_should_hold(
+            daemon_runtime.lid_closed_led_state_should_hold(
                 lid_closed=True,
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
                 agents_active=None,
@@ -4896,50 +5241,79 @@ class AgentMonitorTests(unittest.TestCase):
         )
 
     def test_lid_close_animation_runs_only_when_sleep_prevention_is_inactive(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
         self.assertFalse(
-            status_bar.lid_close_animation_should_run(
+            daemon_runtime.lid_close_animation_should_run(
                 sleep_prevention_policy=SLEEP_PREVENTION_ALWAYS,
                 agents_active=False,
             )
         )
         self.assertFalse(
-            status_bar.lid_close_animation_should_run(
+            daemon_runtime.lid_close_animation_should_run(
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
                 agents_active=True,
             )
         )
         self.assertFalse(
-            status_bar.lid_close_animation_should_run(
+            daemon_runtime.lid_close_animation_should_run(
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
                 agents_active=None,
             )
         )
         self.assertTrue(
-            status_bar.lid_close_animation_should_run(
+            daemon_runtime.lid_close_animation_should_run(
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
                 agents_active=False,
             )
         )
         self.assertTrue(
-            status_bar.lid_close_animation_should_run(
+            daemon_runtime.lid_close_animation_should_run(
                 sleep_prevention_policy=SLEEP_PREVENTION_NEVER,
                 agents_active=True,
             )
         )
 
-    def test_lid_poll_enables_hold_on_close_and_clears_it_on_open(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
+    def test_lid_display_sleep_never_runs_with_an_external_or_unknown_display(self) -> None:
+        self.assertTrue(
+            daemon_runtime.closed_lid_display_sleep_should_request(
+                lid_closed=True,
+                external_display_active=False,
+                system_sleep_disabled=True,
+            )
+        )
+        self.assertFalse(
+            daemon_runtime.closed_lid_display_sleep_should_request(
+                lid_closed=True,
+                external_display_active=True,
+                system_sleep_disabled=True,
+            )
+        )
+        self.assertFalse(
+            daemon_runtime.closed_lid_display_sleep_should_request(
+                lid_closed=True,
+                external_display_active=None,
+                system_sleep_disabled=True,
+            )
+        )
+        self.assertFalse(
+            daemon_runtime.closed_lid_display_sleep_should_request(
+                lid_closed=False,
+                external_display_active=False,
+                system_sleep_disabled=True,
+            )
+        )
+        self.assertFalse(
+            daemon_runtime.closed_lid_display_sleep_should_request(
+                lid_closed=True,
+                external_display_active=False,
+                system_sleep_disabled=False,
+            )
+        )
 
+    def test_lid_poll_enables_hold_on_close_and_clears_it_on_open(self) -> None:
         animations = []
-        controller = status_bar.StatusBarController.alloc().init()
+        controller = SidePulseService().runtime
+        controller.settings = AgentMonitorSettings()
+        controller.sync_closed_lid_awake = lambda **kw: None
         controller.lid_poll_in_flight = True
         controller.pending_lid_error = None
         controller.pending_lid_closed = True
@@ -4949,40 +5323,37 @@ class AgentMonitorTests(unittest.TestCase):
         controller.lid_closed_led_hold_active = False
 
         with (
-            patch("sidepulse.status_bar.log_status_bar"),
+            patch("sidepulse.daemon_runtime.log_runtime"),
             patch.object(
-                status_bar.StatusBarController,
+                daemon_runtime.DaemonRuntime,
                 "should_run_lid_close_animation",
                 return_value=True,
             ),
             patch.object(
-                status_bar.StatusBarController,
+                daemon_runtime.DaemonRuntime,
                 "should_hold_lid_closed_led_state",
                 return_value=True,
             ),
             patch.object(
-                status_bar.StatusBarController,
+                daemon_runtime.DaemonRuntime,
                 "play_lid_animation",
                 side_effect=lambda kind: animations.append(kind),
             ),
         ):
-            controller.handleLidPollResult_(None)
+            controller.accept_lid_state(controller.pending_lid_closed)
             self.assertTrue(controller.lid_closed_led_hold_active)
             self.assertEqual(animations, [LID_ANIMATION_CLOSED])
 
             controller.pending_lid_closed = False
-            controller.handleLidPollResult_(None)
+            controller.accept_lid_state(controller.pending_lid_closed)
 
         self.assertFalse(controller.lid_closed_led_hold_active)
         self.assertEqual(animations, [LID_ANIMATION_CLOSED, LID_ANIMATION_OPEN])
 
     def test_lid_poll_skips_close_animation_while_sleep_prevention_is_active(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
-        controller = status_bar.StatusBarController.alloc().init()
+        controller = SidePulseService().runtime
+        controller.settings = AgentMonitorSettings()
+        controller.sync_closed_lid_awake = lambda **kw: None
         controller.lid_poll_in_flight = True
         controller.pending_lid_error = None
         controller.pending_lid_closed = True
@@ -4992,61 +5363,35 @@ class AgentMonitorTests(unittest.TestCase):
         controller.lid_closed_led_hold_active = True
 
         with (
-            patch("sidepulse.status_bar.log_status_bar"),
+            patch("sidepulse.daemon_runtime.log_runtime"),
             patch.object(
-                status_bar.StatusBarController,
+                daemon_runtime.DaemonRuntime,
                 "should_run_lid_close_animation",
                 return_value=False,
             ),
             patch.object(
-                status_bar.StatusBarController,
+                daemon_runtime.DaemonRuntime,
                 "play_lid_animation",
             ) as play_lid_animation,
         ):
-            controller.handleLidPollResult_(None)
+            controller.accept_lid_state(controller.pending_lid_closed)
 
         self.assertTrue(controller.last_lid_closed)
         self.assertFalse(controller.lid_closed_led_hold_active)
         play_lid_animation.assert_not_called()
 
-    def test_lid_close_hold_suppresses_refresh_until_conditions_change(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
+    def test_daemon_lid_close_hold_suppresses_output_until_conditions_change(self) -> None:
+        service = SidePulseService()
+        service.runtime.lid_closed_led_hold_active = True
+        with patch.object(service.runtime, 'should_hold_lid_closed_led_state', side_effect=[True, False]), patch('sidepulse.daemon_runtime.discover_devices', return_value=[]) as discover:
+            service.sync_outputs()
+            discover.assert_not_called()
+            self.assertTrue(service.runtime.lid_closed_led_hold_active)
+            service.sync_outputs()
+            discover.assert_not_called() # Outputs reuse the runtime discovery result.
+            self.assertFalse(service.runtime.lid_closed_led_hold_active)
 
-        controller = status_bar.StatusBarController.alloc().init()
-        controller.leds_enabled = True
-        controller.lid_closed_led_hold_active = True
-        controller.led_animation_until_monotonic = 0.0
-        controller.led_sync_in_flight = False
-
-        with (
-            patch.object(controller, "sync_virtual_status_device"),
-            patch.object(
-                status_bar.StatusBarController,
-                "should_hold_lid_closed_led_state",
-                side_effect=[True, False],
-            ),
-            patch("sidepulse.status_bar.threading.Thread") as thread,
-            patch("sidepulse.status_bar.log_status_bar"),
-        ):
-            controller.sync_leds(AgentMode.IDLE_READY, None, "agent")
-            thread.assert_not_called()
-            self.assertTrue(controller.lid_closed_led_hold_active)
-
-            controller.sync_leds(AgentMode.WORKING, None, "agent")
-            thread.assert_called_once()
-            thread.return_value.start.assert_called_once()
-
-        self.assertFalse(controller.lid_closed_led_hold_active)
-
-    def test_status_bar_sleep_prevention_never_releases_all_sleep_prevention(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
+    def test_daemon_sleep_prevention_never_releases_all_sleep_prevention(self) -> None:
         fake = SimpleNamespace(
             settings=AgentMonitorSettings(
                 sleep_prevention_policy=SLEEP_PREVENTION_NEVER,
@@ -5066,28 +5411,23 @@ class AgentMonitorTests(unittest.TestCase):
             battery_sleep_safeguard_reason="",
         )
         fake.update_agent_awake_request = (
-            lambda mode: status_bar.StatusBarController.update_agent_awake_request(fake, mode)
+            lambda mode: daemon_runtime.DaemonRuntime.update_agent_awake_request(fake, mode)
         )
         fake.sync_closed_lid_awake = (
-            lambda *, agents_active=None: status_bar.StatusBarController.sync_closed_lid_awake(
+            lambda *, agents_active=None: daemon_runtime.DaemonRuntime.sync_closed_lid_awake(
                 fake,
                 agents_active=agents_active,
             )
         )
 
-        with patch("sidepulse.status_bar.sleep_helper_installed", return_value=False):
-            status_bar.StatusBarController.sync_keep_awake(fake, AgentMode.WORKING)
+        with patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False):
+            daemon_runtime.DaemonRuntime.sync_keep_awake(fake, AgentMode.WORKING)
 
         self.assertFalse(fake.keep_awake.process_running())
         self.assertFalse(fake.closed_lid_awake.process_running())
         self.assertTrue(fake.agent_awake_requested)
 
-    def test_status_bar_sleep_prevention_always_holds_caffeinate_while_agents_idle(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
+    def test_daemon_sleep_prevention_always_holds_caffeinate_while_agents_idle(self) -> None:
         fake = SimpleNamespace(
             settings=AgentMonitorSettings(
                 sleep_prevention_policy=SLEEP_PREVENTION_ALWAYS,
@@ -5107,28 +5447,23 @@ class AgentMonitorTests(unittest.TestCase):
             battery_sleep_safeguard_reason="",
         )
         fake.update_agent_awake_request = (
-            lambda mode: status_bar.StatusBarController.update_agent_awake_request(fake, mode)
+            lambda mode: daemon_runtime.DaemonRuntime.update_agent_awake_request(fake, mode)
         )
         fake.sync_closed_lid_awake = (
-            lambda *, agents_active=None: status_bar.StatusBarController.sync_closed_lid_awake(
+            lambda *, agents_active=None: daemon_runtime.DaemonRuntime.sync_closed_lid_awake(
                 fake,
                 agents_active=agents_active,
             )
         )
 
-        with patch("sidepulse.status_bar.sleep_helper_installed", return_value=False):
-            status_bar.StatusBarController.sync_keep_awake(fake, AgentMode.IDLE_READY)
+        with patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False):
+            daemon_runtime.DaemonRuntime.sync_keep_awake(fake, AgentMode.IDLE_READY)
 
         self.assertTrue(fake.keep_awake.process_running())
         self.assertTrue(fake.closed_lid_awake.process_running())
         self.assertFalse(fake.agent_awake_requested)
 
-    def test_status_bar_sleep_prevention_agents_drives_both_paths(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
+    def test_daemon_sleep_prevention_agents_drives_both_paths(self) -> None:
         fake = SimpleNamespace(
             settings=AgentMonitorSettings(
                 sleep_prevention_policy=SLEEP_PREVENTION_AGENTS,
@@ -5148,43 +5483,38 @@ class AgentMonitorTests(unittest.TestCase):
             battery_sleep_safeguard_reason="",
         )
         fake.update_agent_awake_request = (
-            lambda mode: status_bar.StatusBarController.update_agent_awake_request(fake, mode)
+            lambda mode: daemon_runtime.DaemonRuntime.update_agent_awake_request(fake, mode)
         )
         fake.sync_closed_lid_awake = (
-            lambda *, agents_active=None: status_bar.StatusBarController.sync_closed_lid_awake(
+            lambda *, agents_active=None: daemon_runtime.DaemonRuntime.sync_closed_lid_awake(
                 fake,
                 agents_active=agents_active,
             )
         )
 
-        with patch("sidepulse.status_bar.sleep_helper_installed", return_value=False):
-            status_bar.StatusBarController.sync_keep_awake(fake, AgentMode.WORKING)
+        with patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False):
+            daemon_runtime.DaemonRuntime.sync_keep_awake(fake, AgentMode.WORKING)
 
         self.assertTrue(fake.keep_awake.process_running())
         self.assertTrue(fake.closed_lid_awake.process_running())
 
         fake.agent_awake_grace_until_monotonic = None
-        with patch("sidepulse.status_bar.sleep_helper_installed", return_value=False):
-            status_bar.StatusBarController.sync_keep_awake(fake, AgentMode.IDLE_READY)
+        with patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False):
+            daemon_runtime.DaemonRuntime.sync_keep_awake(fake, AgentMode.IDLE_READY)
 
         self.assertFalse(fake.keep_awake.process_running())
         self.assertFalse(fake.closed_lid_awake.process_running())
 
     def test_sleep_prevention_battery_safeguard_activates_only_on_battery(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
-        active, reason = status_bar.sleep_prevention_battery_safeguard(
+        active, reason = daemon_runtime.sleep_prevention_battery_safeguard(
             BatterySnapshot(percent=19, is_plugged=False),
             20,
         )
-        plugged_active, plugged_reason = status_bar.sleep_prevention_battery_safeguard(
+        plugged_active, plugged_reason = daemon_runtime.sleep_prevention_battery_safeguard(
             BatterySnapshot(percent=19, is_plugged=True),
             20,
         )
-        disabled_active, disabled_reason = status_bar.sleep_prevention_battery_safeguard(
+        disabled_active, disabled_reason = daemon_runtime.sleep_prevention_battery_safeguard(
             BatterySnapshot(percent=5, is_plugged=False),
             0,
         )
@@ -5196,12 +5526,7 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertFalse(disabled_active)
         self.assertEqual(disabled_reason, "disabled")
 
-    def test_status_bar_battery_safeguard_releases_all_sleep_prevention(self) -> None:
-        try:
-            from sidepulse import status_bar
-        except SystemExit as exc:
-            self.skipTest(str(exc))
-
+    def test_daemon_battery_safeguard_releases_all_sleep_prevention(self) -> None:
         fake = SimpleNamespace(
             settings=AgentMonitorSettings(
                 sleep_prevention_policy=SLEEP_PREVENTION_ALWAYS,
@@ -5222,17 +5547,17 @@ class AgentMonitorTests(unittest.TestCase):
             battery_sleep_safeguard_reason="",
         )
         fake.update_agent_awake_request = (
-            lambda mode: status_bar.StatusBarController.update_agent_awake_request(fake, mode)
+            lambda mode: daemon_runtime.DaemonRuntime.update_agent_awake_request(fake, mode)
         )
         fake.sync_closed_lid_awake = (
-            lambda *, agents_active=None: status_bar.StatusBarController.sync_closed_lid_awake(
+            lambda *, agents_active=None: daemon_runtime.DaemonRuntime.sync_closed_lid_awake(
                 fake,
                 agents_active=agents_active,
             )
         )
 
-        with patch("sidepulse.status_bar.sleep_helper_installed", return_value=False):
-            status_bar.StatusBarController.sync_keep_awake(
+        with patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False):
+            daemon_runtime.DaemonRuntime.sync_keep_awake(
                 fake,
                 AgentMode.WORKING,
                 BatterySnapshot(percent=19, is_plugged=False),
@@ -5293,6 +5618,22 @@ class AgentMonitorTests(unittest.TestCase):
         self.assertEqual(disabled_calls, [])
         self.assertTrue(controller.process_running())
         self.assertFalse(controller.changed_system_disable)
+
+    def test_closed_lid_awake_controller_can_skip_duplicate_caffeinate(self) -> None:
+        disabled_calls: list[bool] = []
+        controller = ClosedLidAwakeController(
+            process_factory=lambda *_args, **_kwargs: FakeProcess(),
+            sleep_disabled_setter=disabled_calls.append,
+            use_system_disable=True,
+            use_caffeinate=False,
+        )
+
+        self.assertTrue(
+            controller.update(CLOSED_LID_AWAKE_ALWAYS, agents_active=False)
+        )
+        self.assertEqual(disabled_calls, [True])
+        self.assertFalse(controller.process_running())
+        self.assertTrue(controller.system_disable_active())
 
     def test_closed_lid_awake_controller_drives_existing_system_disable(self) -> None:
         disabled_calls: list[bool] = []
@@ -5358,6 +5699,45 @@ class AgentMonitorTests(unittest.TestCase):
 
         self.assertIn("install-sleep-helper", str(ctx.exception))
         self.assertNotIn("/usr/bin/osascript", calls[0])
+
+    def test_display_sleep_request_uses_the_supported_pmset_command(self) -> None:
+        calls = []
+
+        def runner(command, **kwargs):
+            calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        run_pmset_displaysleepnow(runner=runner)
+
+        self.assertEqual(calls[0][0], ["/usr/bin/pmset", "displaysleepnow"])
+        self.assertEqual(calls[0][1]["check"], False)
+
+    def test_display_sleep_request_reports_failure(self) -> None:
+        def runner(command, **_kwargs):
+            return subprocess.CompletedProcess(command, 1, "", "not allowed")
+
+        with self.assertRaises(DisplaySleepRequestError) as ctx:
+            run_pmset_displaysleepnow(runner=runner)
+
+        self.assertIn("not allowed", str(ctx.exception))
+
+    def test_external_display_detector_requires_an_active_non_builtin_display(self) -> None:
+        quartz = SimpleNamespace(
+            CGGetOnlineDisplayList=lambda *_args: (0, (1, 2, 3), 3),
+            CGDisplayIsBuiltin=lambda display_id: display_id == 1,
+            CGDisplayIsActive=lambda display_id: display_id == 2,
+        )
+        with patch.dict(sys.modules, {"Quartz": quartz}):
+            self.assertTrue(external_display_is_active())
+
+    def test_external_display_detector_returns_unknown_on_failure(self) -> None:
+        quartz = SimpleNamespace(
+            CGGetOnlineDisplayList=lambda *_args: (1, (), 0),
+            CGDisplayIsBuiltin=lambda _display_id: False,
+            CGDisplayIsActive=lambda _display_id: True,
+        )
+        with patch.dict(sys.modules, {"Quartz": quartz}):
+            self.assertIsNone(external_display_is_active())
 
     def test_sleep_helper_sudoers_rule_is_narrow(self) -> None:
         self.assertEqual(
@@ -5452,8 +5832,8 @@ class AgentMonitorTests(unittest.TestCase):
             )
 
     def test_install_defaults_to_standard_state_log_path(self) -> None:
-        parser = build_parser()
-        args = parser.parse_args(["install", "codex"])
+        parser = build_sidepulse_parser()
+        args = parser.parse_args(["setup", "codex"])
 
         with patch.object(
             cli_module,
@@ -5481,27 +5861,35 @@ class AgentMonitorTests(unittest.TestCase):
                 self.assertEqual(save_settings(saved), settings_path)
                 self.assertEqual(load_settings(), saved)
 
-    def test_settings_round_trip_agent_list_timing(self) -> None:
+    def test_settings_round_trip_session_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = Path(tmp) / "settings.json"
-            settings = AgentMonitorSettings().with_agent_list_timing(
-                recent_session_retention_seconds=36 * 60 * 60,
-                idle_timeout_seconds=15 * 60,
-            )
+            settings = AgentMonitorSettings().with_session_timeout(15 * 60)
 
             save_settings(settings, settings_path)
-            loaded = load_settings(settings_path)
 
-            self.assertEqual(
-                AgentMonitorSettings().recent_session_retention_seconds,
-                DEFAULT_RECENT_SESSION_RETENTION_SECONDS,
-            )
-            self.assertEqual(
-                AgentMonitorSettings().idle_timeout_seconds,
-                DEFAULT_IDLE_TIMEOUT_SECONDS,
-            )
-            self.assertEqual(loaded.recent_session_retention_seconds, 36 * 60 * 60)
-            self.assertEqual(loaded.idle_timeout_seconds, 15 * 60)
+            self.assertEqual(load_settings(settings_path).session_timeout_seconds, 15 * 60)
+            self.assertEqual(json.loads(settings_path.read_text())["agent_list"],
+                             {"session_timeout_seconds": 15 * 60, "hide_sessions_on_exit": False})
+
+            self.assertFalse(load_settings(settings_path).hide_sessions_on_exit)
+            save_settings(settings.with_hide_sessions_on_exit(True), settings_path)
+            self.assertTrue(load_settings(settings_path).hide_sessions_on_exit)
+
+    def test_settings_migrate_legacy_session_timeouts(self) -> None:
+        cases = (
+            ({"agent_list": {"recent_session_retention_seconds": 7200}}, 7200),
+            ({"idle_timeout_seconds": 1800}, 1800),
+            ({"agent_list": {"recent_session_retention_seconds": 7200,
+                             "idle_timeout_seconds": 1800}}, 1800),
+            ({"agent_list": {"idle_timeout_seconds": 1800, "session_timeout_seconds": 0}}, 0),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            for settings, expected in cases:
+                with self.subTest(settings=settings):
+                    settings_path.write_text(json.dumps(settings))
+                    self.assertEqual(load_settings(settings_path).session_timeout_seconds, expected)
 
     def test_settings_round_trip_agent_animations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5583,6 +5971,11 @@ class AgentMonitorTests(unittest.TestCase):
             AGENT_ANIMATION_PURPLE_ATTENTION,
             AGENT_ANIMATION_PURPLE_COMPLETE,
             AGENT_ANIMATION_PURPLE_LID_OPEN,
+            AGENT_ANIMATION_NEON_IDLE,
+            AGENT_ANIMATION_NEON_ROLL,
+            AGENT_ANIMATION_NEON_ATTENTION,
+            AGENT_ANIMATION_NEON_COMPLETE,
+            AGENT_ANIMATION_NEON_LID_OPEN,
             AGENT_ANIMATION_NIGHT_RIDER,
             AGENT_ANIMATION_LID_OPEN,
             AGENT_ANIMATION_LID_CLOSED,
@@ -5682,11 +6075,36 @@ class AgentMonitorTests(unittest.TestCase):
             AGENT_ANIMATION_LID_CLOSED,
         )
 
+        neon = settings.with_applied_agent_animation_profile(
+            AGENT_ANIMATION_PROFILE_NEON
+        )
+        self.assertEqual(
+            neon.matching_agent_animation_profile_id(),
+            AGENT_ANIMATION_PROFILE_NEON,
+        )
+        self.assertEqual(
+            neon.agent_animation_id(AgentMode.WORKING),
+            AGENT_ANIMATION_NEON_ROLL,
+        )
+        self.assertEqual(
+            neon.agent_animation_id(AgentMode.COMPLETED),
+            AGENT_ANIMATION_NEON_COMPLETE,
+        )
+        self.assertEqual(
+            neon.agent_animation_id(ANIMATION_STATE_LID_OPEN),
+            AGENT_ANIMATION_NEON_LID_OPEN,
+        )
+        self.assertEqual(
+            neon.agent_animation_id(ANIMATION_STATE_LID_CLOSED),
+            AGENT_ANIMATION_LID_CLOSED,
+        )
+
     def test_shipped_profile_json_matches_builtin_profiles(self) -> None:
         profiles = builtin_agent_animation_profiles()
         expected = {
             "cyan": AGENT_ANIMATION_PROFILE_CYAN,
             "ember": AGENT_ANIMATION_PROFILE_EMBER,
+            "neon": AGENT_ANIMATION_PROFILE_NEON,
             "purple": AGENT_ANIMATION_PROFILE_PURPLE,
         }
         for file_stem, profile_id in expected.items():
@@ -5739,6 +6157,7 @@ class AgentMonitorTests(unittest.TestCase):
             {
                 AGENT_ANIMATION_PROFILE_CYAN,
                 AGENT_ANIMATION_PROFILE_EMBER,
+                AGENT_ANIMATION_PROFILE_NEON,
                 AGENT_ANIMATION_PROFILE_PURPLE,
             },
         )
@@ -5813,10 +6232,9 @@ class AgentMonitorTests(unittest.TestCase):
             loaded = load_settings(settings_path)
 
             self.assertEqual(
-                loaded.recent_session_retention_seconds,
-                DEFAULT_RECENT_SESSION_RETENTION_SECONDS,
+                loaded.session_timeout_seconds,
+                DEFAULT_SESSION_TIMEOUT_SECONDS,
             )
-            self.assertEqual(loaded.idle_timeout_seconds, DEFAULT_IDLE_TIMEOUT_SECONDS)
 
     def test_default_sources_respect_transcript_settings(self) -> None:
         settings = AgentMonitorSettings(
@@ -6108,8 +6526,8 @@ class AgentMonitorTests(unittest.TestCase):
             [str(launcher)],
         )
         self.assertTrue(plist["RunAtLoad"])
-        self.assertEqual(plist["StandardOutPath"], "/tmp/sidepulse.out.log")
-        self.assertEqual(plist["StandardErrorPath"], "/tmp/sidepulse.err.log")
+        self.assertEqual(plist["StandardOutPath"], str(Path("/tmp/sidepulse.out.log")))
+        self.assertEqual(plist["StandardErrorPath"], str(Path("/tmp/sidepulse.err.log")))
         self.assertNotIn("KeepAlive", plist)
 
     def test_status_bar_launcher_uses_background_item_name(self) -> None:
@@ -6132,20 +6550,21 @@ class AgentMonitorTests(unittest.TestCase):
 
         self.assertIn("status-bar start --foreground", script)
 
+    @unittest.skipIf(os.name == "nt", "POSIX command spelling; native frozen command checked separately")
     def test_frozen_hook_command_uses_internal_cli(self) -> None:
         with patch("sidepulse.install.sys.frozen", True, create=True):
             command = hook_command("codex", Path("/tmp/codex events.jsonl"))
 
         self.assertEqual(
             command,
-            f"{sys.executable} agent-monitor hook-log --provider codex "
+            f"{sys.executable} hook-log --provider codex "
             "--log '/tmp/codex events.jsonl' ; true",
         )
 
     def test_hook_command_is_fail_open(self) -> None:
         command = hook_command("grok", Path("/tmp/grok.jsonl"), python_executable="python3")
 
-        self.assertTrue(command.endswith("; true"))
+        self.assertTrue(fail_open(command))
 
     def test_legacy_hook_entry_points_still_log_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -6178,6 +6597,7 @@ class AgentMonitorTests(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertTrue(all(json.loads(line)["sessionId"] == "legacy" for line in lines))
 
+    @unittest.skipIf(os.name == 'nt', 'macOS/POSIX desktop launcher or UI socket')
     def test_status_bar_install_removes_legacy_com_sidepulse_plist(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -6324,8 +6744,8 @@ class AgentMonitorTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
 
             with (
-                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501),
-                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501),
+                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501, create=True),
+                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501, create=True),
                 patch("sidepulse.sd_eject_guard_launch.subprocess.run", side_effect=fake_run),
             ):
                 result = install_sd_eject_guard(
@@ -6373,8 +6793,8 @@ class AgentMonitorTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
 
             with (
-                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501),
-                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501),
+                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501, create=True),
+                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501, create=True),
                 patch("sidepulse.sd_eject_guard_launch.subprocess.run", side_effect=fake_run),
             ):
                 result = install_sd_eject_guard(
@@ -6416,8 +6836,8 @@ class AgentMonitorTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
 
             with (
-                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501),
-                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501),
+                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501, create=True),
+                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501, create=True),
                 patch("sidepulse.sd_eject_guard_launch.subprocess.run", side_effect=fake_run),
             ):
                 result = install_sd_eject_guard(
@@ -6454,8 +6874,8 @@ class AgentMonitorTests(unittest.TestCase):
             system_paths.plist_path.write_bytes(b"system")
 
             with (
-                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501),
-                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501),
+                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501, create=True),
+                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501, create=True),
                 patch("sidepulse.sd_eject_guard_launch.subprocess.run") as run,
             ):
                 results = stop_sd_eject_guard(
@@ -6495,8 +6915,8 @@ class AgentMonitorTests(unittest.TestCase):
             legacy.write_bytes(b"legacy")
 
             with (
-                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501),
-                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501),
+                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501, create=True),
+                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501, create=True),
                 patch("sidepulse.sd_eject_guard_launch.subprocess.run") as run,
             ):
                 results = uninstall_sd_eject_guard(
@@ -6530,7 +6950,7 @@ class AgentMonitorTests(unittest.TestCase):
                 stderr_path=base / "system" / "err.log",
             )
 
-            with patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501):
+            with patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=501, create=True):
                 with self.assertRaisesRegex(SdEjectGuardInstallError, "requires root"):
                     install_sd_eject_guard(
                         scope="system",
@@ -6568,9 +6988,9 @@ class AgentMonitorTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
 
             with (
-                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=0),
-                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501),
-                patch("sidepulse.sd_eject_guard_launch.os.chown") as chown,
+                patch("sidepulse.sd_eject_guard_launch.os.geteuid", return_value=0, create=True),
+                patch("sidepulse.sd_eject_guard_launch.os.getuid", return_value=501, create=True),
+                patch("sidepulse.sd_eject_guard_launch.os.chown", create=True) as chown,
                 patch("sidepulse.sd_eject_guard_launch.subprocess.run", side_effect=fake_run),
             ):
                 result = install_sd_eject_guard(
@@ -6588,7 +7008,7 @@ class AgentMonitorTests(unittest.TestCase):
             chown.assert_any_call(system_paths.binary_path, 0, 0)
             chown.assert_any_call(system_paths.plist_path, 0, 0)
 
-    def test_watch_filters_to_recent_statuses(self) -> None:
+    def test_status_views_keep_all_daemon_statuses(self) -> None:
         now = datetime.now(timezone.utc)
         recent = AgentStatus(
             provider="codex",
@@ -6614,9 +7034,9 @@ class AgentMonitorTests(unittest.TestCase):
             collected_at=now,
         )
 
-        visible = visible_watch_statuses(snapshot, recent_seconds=120, include_stale=False)
+        visible = visible_statuses(snapshot, include_stale=False)
 
-        self.assertEqual([status.agent_id for status in visible], ["recent"])
+        self.assertEqual([status.agent_id for status in visible], ["recent", "older"])
 
     def test_orphaned_tool_running_expires_before_session_stale_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -7534,6 +7954,14 @@ class AgentMonitorTests(unittest.TestCase):
                                 },
                             }
                         ),
+                        json.dumps(
+                            {
+                                "timestamp": now.isoformat(),
+                                "type": "user",
+                                "isCompactSummary": True,
+                                "message": {"role": "user", "content": "Summary of the previous conversation."},
+                            }
+                        ),
                     ]
                 )
                 + "\n"
@@ -8111,6 +8539,7 @@ team id YOUR_TEAM_ID, push key '/path/to/AuthKey_YOUR_KEY_ID.p8'
             "cd '/tmp/project with spaces' && codex resume 019ee395-2f64-7cc3-b566-afcc1d626160",
         )
 
+    @patch("sidepulse.session_actions.vscode_url_available", new=lambda url: True)
     def test_session_default_open_action_follows_origin(self) -> None:
         def status_for(provider: str, origin: str) -> AgentStatus:
             return AgentStatus(
@@ -8146,6 +8575,7 @@ team id YOUR_TEAM_ID, push key '/path/to/AuthKey_YOUR_KEY_ID.p8'
             SESSION_OPEN_APP,
         )
 
+    @patch("sidepulse.session_actions.vscode_url_available", new=lambda url: True)
     def test_claude_session_actions_build_app_link_and_resume_command(self) -> None:
         status = AgentStatus(
             provider="claude",
