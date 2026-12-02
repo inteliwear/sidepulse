@@ -109,3 +109,53 @@ def test_invalid_permission_marker_does_not_mutate_state(runtime, action):
     with pytest.raises(StatusError, match='Unknown hook permission action'):
         store.submit({**report('SubagentStop'), '_hook_permission_action': action})
     assert (store.statuses(), store.pending_events('observer')) == before
+
+
+def test_size_limit_applies_to_each_forwarded_approval(runtime, monkeypatch):
+    from sidepulse import program_status
+
+    store, _ = runtime
+    first = report('PermissionRequest', agent_id='child-a', tool_name='Bash')
+    second = report('PermissionRequest', agent_id='child-b', tool_name='Bash')
+    store.submit(first)
+    _, event = store.pending_events('observer')[-1]
+
+    # Fit one ordinary report and one forwarded event, with room for the
+    # sequence and timestamp. Additional owners must use a separate budget.
+    envelope = {key: event[key] for key in ('publisher', 'seq', 'updated_at')}
+    sizes = (len(program_status.encoded(value).encode('utf-8')) for value in ({**second, **envelope}, event))
+    limit = max(sizes) + 32
+    monkeypatch.setattr(program_status, 'MAX_BYTES', limit)
+    store.submit(second)
+    _, event = store.pending_events('observer')[-1]
+    assert event['context']['agent_id'] == 'child-b'
+    assert '_hook_permissions' not in event
+    assert len(program_status.encoded(event).encode('utf-8')) <= limit
+
+    store.submit(report('SubagentStop', agent_id='child-b'))
+    _, event = store.pending_events('observer')[-1]
+    assert event['context']['agent_id'] == 'child-a'
+    assert event['status']['kind'] == 'permission'
+
+
+def test_oversize_forwarded_status_can_be_retried_without_losing_approval(runtime, monkeypatch):
+    from sidepulse import program_status
+
+    store, _ = runtime
+    store.submit(report('PermissionRequest', agent_id='child-a', tool_name='Bash', cwd='/work/' + 'project/' * 32))
+    before = store.pending_events('observer')
+    _, event = before[-1]
+    stop = report('SubagentStop', agent_id='child-a')
+    envelope = {key: event[key] for key in ('publisher', 'seq', 'updated_at')}
+    # The incoming stop fits; the forwarded event also inherits the project path.
+    with monkeypatch.context() as limited:
+        request_size = len(program_status.encoded({**stop, **envelope}).encode('utf-8'))
+        limited.setattr(program_status, 'MAX_BYTES', request_size + 16)
+        with pytest.raises(StatusError, match='Status message exceeds'):
+            store.submit(stop)
+    assert store.pending_events('observer') == before
+    store.submit(report('SubagentStop', agent_id='child-b'))
+    assert store.pending_events('observer')[-1][1]['context']['agent_id'] == 'child-a'
+    ack = store.submit(stop)
+    assert store.pending_events('observer')[-1][1]['status']['state'] == 'done'
+    assert store.submit(stop) == ack

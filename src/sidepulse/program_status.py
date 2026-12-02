@@ -222,13 +222,10 @@ def _ignore_pane_update(previous: dict, update: dict) -> bool:
     return source == TERMINAL_EVENT and old_source not in {HERDR_EVENT, TERMINAL_EVENT}
 
 
-def _account_hook_permissions(previous: dict | None, update: dict, action: str | None) -> None:
-    # Keep the latest wait per owner on the local row. Clearing or evicting
-    # the row or reusing its pane starts the next occupant with no waits.
+def _account_hook_permissions(pending: dict, update: dict, action: str | None) -> dict:
     state = update['status']['state']
     if state == 'clear' or action == 'end':
-        return
-    pending = previous.get('_hook_permissions', {}) if previous else {}
+        return {}
     if action in {'wait', 'release'}:
         pending = pending.copy()
         record_id = update['status'].get('id', '')
@@ -240,8 +237,7 @@ def _account_hook_permissions(previous: dict | None, update: dict, action: str |
             pending[owner] = (update['status'], update.get('context', {}))
         elif pending and state in {'idle', 'working', 'done'}:
             update['status'], update['context'] = next(reversed(pending.values()))
-    if pending:
-        update['_hook_permissions'] = pending
+    return pending
 
 
 def installation_publisher(path=None) -> str:
@@ -278,6 +274,9 @@ class ProgramState:
         self.lock = threading.RLock()
         self._sessions = OrderedDict()
         self._closed_sessions = {}
+        # Outstanding waits are local bookkeeping. Only the visible owner's
+        # status and context belong in the update sent to subscribers.
+        self._hook_permissions = {}
         # Clear records keep a replay guard within the same bounded latest-session set.
         self._sequences = OrderedDict()
         self._suppressed = set()
@@ -369,7 +368,8 @@ class ProgramState:
                 sequence = report.get('seq', update['seq'])
                 if type(sequence) is not int or sequence != update['seq']:
                     raise StatusError('Sequence gap or duplicate; submit without seq locally')
-                _account_hook_permissions(previous, update, action)
+                pending = self._hook_permissions.get(key, {}) if previous is not None else {}
+                pending = _account_hook_permissions(pending, update, action)
                 if t3_scan and (previous is None or previous.get('_t3_scan')):
                     update['_t3_scan'] = True
                 wait = report.get('_tool_wait')
@@ -378,6 +378,11 @@ class ProgramState:
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
                 self._apply_update('local', update)
+                # Commit the new owner set only after the visible update was accepted.
+                if pending:
+                    self._hook_permissions[key] = pending
+                else:
+                    self._hook_permissions.pop(key, None)
                 if suppressed:
                     self._suppressed.add(scope)
                 self._revision += 1
@@ -475,6 +480,8 @@ class ProgramState:
         self._sequences.pop(key, None)
         self._sequences[key] = update['seq']
         self._sessions.pop(key, None)
+        if update['status']['state'] == 'clear':
+            self._hook_permissions.pop(key, None)
         if update['status']['state'] != 'clear':
             self._closed_sessions.pop(key, None)
             self._sessions[key] = update
@@ -494,10 +501,12 @@ class ProgramState:
         else:
             self._closed_sessions.pop(key, None)
         while len(self._sessions) > MAX_SESSIONS:
-            self._sessions.popitem(last=False)
+            oldest, _ = self._sessions.popitem(last=False)
+            self._hook_permissions.pop(oldest, None)
         while len(self._sequences) > MAX_SESSIONS * 2:
             oldest, _ = self._sequences.popitem(last=False)
             self._sessions.pop(oldest, None)
+            self._hook_permissions.pop(oldest, None)
             if oldest[0] == 'local':
                 self._suppressed.discard(oldest[2])
 
@@ -563,6 +572,7 @@ class ProgramState:
                 self._append_event(sender, {'v': 1, 'type': 'program_status', 'status': {'state': 'clear'},
                     'publisher': publisher, 'scope': scope, 'updated_at': int(datetime.now(timezone.utc).timestamp() * 1000)})
                 self._sessions.pop(key, None)
+                self._hook_permissions.pop(key, None)
                 del self._sequences[key]
 
     @staticmethod
@@ -611,6 +621,7 @@ class ProgramState:
         with self.lock:
             self._sessions.clear()
             self._closed_sessions.clear()
+            self._hook_permissions.clear()
             self._sequences.clear()
             self._suppressed.clear()
             self._receipts.clear()
