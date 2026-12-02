@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import threading
@@ -138,6 +139,47 @@ def test_reused_pane_does_not_keep_direct_status_for_previous_agent(integration)
     row, = state.statuses()
     assert row.session_id == 'next'
     assert row.mode.value == 'working'
+
+
+@pytest.mark.parametrize('occupant', ['worker', 'closed-worker', 'ordinary'])
+def test_suppressed_codex_worker_stays_hidden_across_herdr_sync(integration, tmp_path, occupant):
+    state, agent, _ = integration
+    agent.update(agent='codex', agent_session={'kind': 'id', 'value': 'worker'})
+    herdr.sync()
+    row, = state.statuses()
+    pane = _scope(row)
+    assert row.session_id == 'worker'
+
+    if occupant == 'closed-worker':
+        state.submit({'v': 1, 'type': 'program_status', 'scope': pane, 'status': {'state': 'clear'},
+                      'context': {'event_name': 'SessionClosed'}})
+        assert state.statuses(include_closed=True)[0].session_id == 'worker'
+    elif occupant == 'ordinary':
+        state.submit(hook_report('codex', {'session_id': 'ordinary', 'hook_event_name': 'UserPromptSubmit',
+                                           'prompt': 'Run the tests'}))
+        assert state.statuses()[0].session_id == 'ordinary'
+
+    # A second publisher can report the same native session and pane identifiers.
+    state.receive_update('peer', {'v': 1, 'type': 'program_status', 'publisher': state.publisher,
+                                  'scope': pane, 'seq': 1, 'updated_at': 1, 'status': {'state': 'working'},
+                                  'context': {'provider': 'codex', 'session_id': 'worker'}})
+    remote = next(row for row in state.statuses() if row.origin == 'peer')
+    transcript = tmp_path / 'worker.jsonl'
+    transcript.write_text(json.dumps({'type': 'session_meta', 'payload': {
+        'id': 'worker', 'source': {'internal': 'memory_consolidation'},
+    }}) + '\n')
+    state.submit(hook_report('codex', {'session_id': 'worker', 'hook_event_name': 'PreToolUse',
+                                       'tool_name': 'exec_command', 'transcript_path': str(transcript)}))
+    state.submit(hook_report('codex', {'session_id': 'worker', 'hook_event_name': 'PostToolUse',
+                                       'tool_name': 'exec_command'}))
+    expected = ['ordinary', 'worker'] if occupant == 'ordinary' else ['worker']
+    assert [row.session_id for row in state.statuses(include_closed=True)] == expected
+    herdr.sync()
+    rows = state.statuses(include_closed=True)
+    assert [row.session_id for row in rows] == expected
+    assert remote in rows
+    pane_updates = [event for _, event in state.pending_events('phone', local_only=True) if event['scope'] == pane]
+    assert [update['status']['state'] for update in pane_updates] == ['working' if occupant == 'ordinary' else 'clear']
 
 
 def test_wrapped_osc_uses_pane_scope(integration):

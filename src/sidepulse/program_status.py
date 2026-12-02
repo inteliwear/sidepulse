@@ -98,6 +98,14 @@ def hook_scope(provider: str, identity: str) -> str:
     return provider + '-' + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
+def _codex_session_scope(update: dict) -> str | None:
+    context = update.get('context', {})
+    session_id = context.get('session_id')
+    if context.get('provider') == 'codex' and session_id:
+        return hook_scope('codex', session_id)
+    return None
+
+
 def is_integrated_session(scope: str, context: dict) -> bool:
     if HERDR_SCOPE.fullmatch(scope) or context.get('t3_link'):
         return True
@@ -338,6 +346,8 @@ class ProgramState:
                 hook_scope = report.get('_hook_scope')
                 if isinstance(hook_scope, str) and hook_scope in self._suppressed:
                     ignored = True
+                if _codex_session_scope(update) in self._suppressed:
+                    ignored = True
                 if previous and not (previous['status']['state'] == 'done' and now - previous['updated_at'] > 1200000):
                     ignored = ignored or _ignore_pane_update(previous, update)
             if not ignored:
@@ -352,8 +362,9 @@ class ProgramState:
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
                 self._apply_update('local', update)
-                if suppressed:
+                if suppressed and scope not in self._suppressed:
                     self._suppressed.add(scope)
+                    self._clear_worker_panes(scope, update['updated_at'])
                 self._revision += 1
             ack = {'ok': True, 'seq': self._sequences.get(key, 0), 'revision': self._revision}
             if receipt:
@@ -386,6 +397,19 @@ class ProgramState:
                 if update.get('_t3_scan'):
                     self.submit({'v': 1, 'type': 'program_status', 'scope': scope,
                                  'status': {'state': 'clear'}})
+
+    def _clear_worker_panes(self, worker_scope: str, updated_at: int) -> None:
+        # Herdr may have reported the worker before a hook identified it as internal.
+        rows = {**self._closed_sessions, **self._sessions}
+        for key, row in rows.items():
+            sender, publisher, pane = key
+            if (sender == 'local' and publisher == self.publisher and HERDR_SCOPE.fullmatch(pane)
+                    and _codex_session_scope(row) == worker_scope):
+                self._apply_update('local', {
+                    'v': 1, 'type': 'program_status', 'publisher': publisher, 'scope': pane,
+                    'seq': self._sequences.get(key, 0) + 1, 'updated_at': updated_at,
+                    'status': {'state': 'clear'},
+                })
 
     def _scope_for_thread(self, scope, context):
         provider = context.get('provider')
