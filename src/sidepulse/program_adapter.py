@@ -113,7 +113,7 @@ def hook_report(provider: str, line: dict) -> dict | None:
     status = {'state': states[mode]}
     if record.agent_id:
         status['id'] = 'agents/' + hashlib.sha256(record.agent_id.encode()).hexdigest()[:32]
-    if record.event_name == 'PermissionRequest':
+    if record.event_name == 'PermissionRequest' and status['state'] == 'blocked':
         status['id'] = wait_id(record)
     if status['state'] == 'blocked':
         permission = 'permission' in record.event_name.lower() or (
@@ -140,6 +140,10 @@ def hook_report(provider: str, line: dict) -> dict | None:
     from .herdr import current_pane_scope
     if pane_scope := current_pane_scope():
         result.update(scope=pane_scope, _hook_scope=scope)
+    from .codex_hook import is_automatic_permission
+    if is_automatic_permission(provider, record.event_name, record.raw):
+        # Automatic review is work, but cannot resolve an existing human wait.
+        result['unless_state'] = 'blocked'
     if record.event_name == 'Notification':
         result['unless_state'] = 'done'
     if (provider == 'codex' and not codex_question_tool(record)
