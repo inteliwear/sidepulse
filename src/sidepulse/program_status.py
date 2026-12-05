@@ -21,6 +21,7 @@ SEGMENT = re.compile(r'[A-Za-z0-9_.+-]{1,32}\Z')
 MAX_BYTES = 65536
 MAX_SESSIONS = 64
 RECENT_SESSION_LIMIT = 10
+ACTIVE_NAMED_SESSION_WINDOW_MS = 3600000
 CONTEXT_LIMITS = {'provider': 128, 'session_id': 512, 'agent_id': 512,
                   'cwd': 4096, 'origin': 512, 'display_name': 512, 'tool_name': 512,
                   'mode': 64, 'event_name': 128, 'source_name': 256, 'title': 512, 'title_source': 16,
@@ -98,16 +99,31 @@ def hook_scope(provider: str, identity: str) -> str:
     return provider + '-' + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
+def _anonymous_hook_scope(context: dict) -> str | None:
+    provider = context.get('provider')
+    if not provider or context.get('session_id'):
+        return None
+    agent_id = context.get('agent_id')
+    identity = f'{provider}:agent:{agent_id}' if agent_id else f'{provider}:unknown'
+    return hook_scope(provider, identity)
+
+
+def _normalized_cwd(value: object) -> str | None:
+    return os.path.normpath(value) if isinstance(value, str) and value.strip() else None
+
+
 def is_integrated_session(scope: str, context: dict) -> bool:
     if HERDR_SCOPE.fullmatch(scope) or context.get('t3_link'):
         return True
     provider = context.get('provider')
-    session_id = context.get('session_id')
-    if not provider or not session_id:
+    if not provider:
         return False
-    return scope == hook_scope(provider, session_id) or (
-        provider == 'opencode' and scope == f'opencode-{session_id}'
-    )
+    session_id = context.get('session_id')
+    if session_id:
+        return scope == hook_scope(provider, session_id) or (
+            provider == 'opencode' and scope == f'opencode-{session_id}'
+        )
+    return scope == _anonymous_hook_scope(context)
 
 
 def validate_context(value: object) -> dict:
@@ -315,8 +331,15 @@ class ProgramState:
                 for field in fields:
                     if field in incoming:
                         context[field] = incoming[field]
+                changed = False
                 if context != previous.get('context', {}):
                     self._apply_update('local', {**previous, 'seq': update['seq'], 'context': context})
+                    changed = True
+                if self._clear_t3_thread_placeholders(
+                    scope, context, max(previous['updated_at'], update['updated_at']),
+                ):
+                    changed = True
+                if changed:
                     self._revision += 1
                 return {'ok': True, 'seq': self._sequences[key], 'revision': self._revision}
             herdr_pane = HERDR_SCOPE.fullmatch(scope)
@@ -354,6 +377,20 @@ class ProgramState:
                 self._apply_update('local', update)
                 if suppressed:
                     self._suppressed.add(scope)
+                else:
+                    ending_row = self._sessions.get(key)
+                    if ending_row is not None:
+                        ending_context = ending_row.get('context', {})
+                    else:
+                        ending_context = {
+                            **(previous.get('context', {}) if previous else {}),
+                            **update.get('context', {}),
+                        }
+                    self._clear_t3_thread_placeholders(scope, ending_context, update['updated_at'])
+                    self._close_anonymous_leftovers(
+                        scope, ending_context, update['updated_at'], update['status']['state'],
+                        incoming_event_name=update.get('context', {}).get('event_name'),
+                    )
                 self._revision += 1
             ack = {'ok': True, 'seq': self._sequences.get(key, 0), 'revision': self._revision}
             if receipt:
@@ -406,6 +443,127 @@ class ProgramState:
             ):
                 return existing_scope
         return scope
+
+    def _clear_t3_thread_placeholders(self, scope: str, context: dict, updated_at: int) -> bool:
+        provider = context.get('provider')
+        session_id = context.get('session_id')
+        t3_link = context.get('t3_link')
+        if not provider or not session_id or not t3_link:
+            return False
+        cleared = False
+        for (sender, publisher, cand_scope), cand in list(self._sessions.items()):
+            if (sender, publisher) != ('local', self.publisher) or cand_scope == scope:
+                continue
+            cand_context = cand.get('context', {})
+            if cand_context.get('provider') != provider or cand_context.get('t3_link') != t3_link:
+                continue
+            if cand_context.get('session_id') or cand_scope == _anonymous_hook_scope(cand_context):
+                continue
+            cand_key = ('local', self.publisher, cand_scope)
+            clear_update = validate_update({
+                'v': 1,
+                'type': 'program_status',
+                'publisher': self.publisher,
+                'scope': cand_scope,
+                'seq': self._sequences.get(cand_key, 0) + 1,
+                'updated_at': max(updated_at, cand['updated_at']),
+                'status': {'state': 'clear'},
+            })
+            self._apply_update('local', clear_update)
+            cleared = True
+        return cleared
+
+    def _has_other_active_named_session(
+        self,
+        *,
+        provider: str,
+        cwd: str,
+        origin: str | None,
+        ending_updated_at: int,
+        exclude_scopes: set[str],
+    ) -> bool:
+        for (sender, publisher, scope), row in self._sessions.items():
+            if (sender, publisher) != ('local', self.publisher) or scope in exclude_scopes:
+                continue
+            if row['status']['state'] not in {'working', 'blocked', 'error'}:
+                continue
+            if ending_updated_at - row['updated_at'] > ACTIVE_NAMED_SESSION_WINDOW_MS:
+                continue
+            context = row.get('context', {})
+            if context.get('provider') != provider:
+                continue
+            if not (context.get('session_id') or context.get('t3_link')):
+                continue
+            if _normalized_cwd(context.get('cwd')) != cwd:
+                continue
+            row_origin = context.get('origin')
+            if origin and row_origin and row_origin != origin:
+                continue
+            return True
+        return False
+
+    def _close_anonymous_leftovers(
+        self,
+        ending_scope: str,
+        ending_context: dict,
+        ending_updated_at: int,
+        ending_state: str,
+        *,
+        incoming_event_name: str | None = None,
+    ) -> None:
+        provider = ending_context.get('provider')
+        session_id = ending_context.get('session_id')
+        t3_link = ending_context.get('t3_link')
+        if not provider or not (session_id or t3_link):
+            return
+        if ending_context.get('agent_id') or incoming_event_name == 'SubagentStop':
+            return
+        ended = ending_state in {'done', 'clear'} or (
+            ending_state == 'idle' and incoming_event_name in {'Interrupt', 'turn.interrupted'}
+        )
+        if not ended:
+            return
+        ending_cwd = _normalized_cwd(ending_context.get('cwd'))
+        ending_origin = ending_context.get('origin')
+
+        for (sender, publisher, cand_scope), cand in list(self._sessions.items()):
+            if (sender, publisher) != ('local', self.publisher) or cand_scope == ending_scope:
+                continue
+            if cand['status']['state'] in {'done', 'blocked'} or cand['updated_at'] > ending_updated_at:
+                continue
+            cand_context = cand.get('context', {})
+            if cand_context.get('provider') != provider or cand_scope != _anonymous_hook_scope(cand_context):
+                continue
+            cand_link = cand_context.get('t3_link')
+            if t3_link or cand_link:
+                if cand_link != t3_link:
+                    continue
+            else:
+                cand_cwd = _normalized_cwd(cand_context.get('cwd'))
+                if not ending_cwd or cand_cwd != ending_cwd:
+                    continue
+                cand_origin = cand_context.get('origin')
+                if ending_origin and cand_origin and cand_origin != ending_origin:
+                    continue
+                if self._has_other_active_named_session(
+                    provider=provider,
+                    cwd=ending_cwd,
+                    origin=cand_origin or ending_origin,
+                    ending_updated_at=ending_updated_at,
+                    exclude_scopes={ending_scope, cand_scope},
+                ):
+                    continue
+            cand_key = ('local', self.publisher, cand_scope)
+            clear_update = validate_update({
+                'v': 1,
+                'type': 'program_status',
+                'publisher': self.publisher,
+                'scope': cand_scope,
+                'seq': self._sequences.get(cand_key, 0) + 1,
+                'updated_at': ending_updated_at,
+                'status': {'state': 'clear'},
+            })
+            self._apply_update('local', clear_update)
 
     def _apply_update(self, sender, update):
         key = (sender, update['publisher'], update['scope'])

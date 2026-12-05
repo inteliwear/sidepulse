@@ -641,3 +641,691 @@ def test_native_t3_question_text_uses_the_hook_report_message(source, provider):
     row, = state.statuses()
     assert row.mode == AgentMode.WAITING_FOR_INPUT
     assert row.message == hook["status"]["msg"] == question
+
+
+def acp_request_line(at, method, status, *, provider="antigravity", thread="thread", **payload):
+    date = datetime.fromtimestamp(at, timezone.utc).isoformat()
+    packet = {
+        "event": {
+            "kind": "request",
+            "provider": provider,
+            "threadId": thread,
+            "createdAt": date,
+            "payload": {"method": method, "status": status, **payload},
+        },
+    }
+    return f"[{date}] NTIVE: {json.dumps(packet)}\n"
+
+
+def write_v2_state(userdata, *, threads=(), turns=()):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(userdata / "statev2.sqlite")) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_turns (
+                turn_id TEXT PRIMARY KEY,
+                provider_thread_id TEXT,
+                ordinal INTEGER,
+                status TEXT,
+                started_at TEXT,
+                completed_at TEXT
+            )""")
+            for row in threads:
+                db.execute(
+                    "INSERT OR REPLACE INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)",
+                    row,
+                )
+            for row in turns:
+                db.execute(
+                    "INSERT OR REPLACE INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?)",
+                    row,
+                )
+
+
+def iso_at(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
+def antigravity_hook(event, raw, *, t3_link=None):
+    from sidepulse.antigravity_hook import normalize_payload
+
+    payload = normalize_payload(event, raw)
+    assert payload is not None
+    if t3_link is not None:
+        payload["t3_link"] = t3_link
+    return hook_report("antigravity", payload)
+
+
+def test_t3_antigravity_acp_normal_run_with_hooks_and_stop_completes(source, monkeypatch):
+    from sidepulse.program_presentation import ProgramMonitor
+
+    t3, log, state = source
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(t3.home / "config"))
+    monitor = ProgramMonitor(state)
+    now = time.time()
+    conv = "ag-conv-normal"
+    base = {
+        "conversationId": conv,
+        "workspacePaths": ["/work/project"],
+        "transcriptPath": f"/a/antigravity-cli/brain/{conv}/log",
+    }
+
+    add(log, [acp_request_line(now - 10, "session/prompt", "started")])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 10),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "running", iso_at(now - 10), None)],
+    )
+    t3.poll(now=now)
+    row, = state.statuses()
+    assert (row.provider, row.session_id, row.mode) == ("antigravity", conv, AgentMode.WORKING)
+    assert row.t3_link == "t3code://threads/environment/thread"
+
+    state.submit(antigravity_hook("PreInvocation", {**base, "lastUserInput": "Check status"}), observed_at=int((now - 9) * 1000))
+    state.submit(antigravity_hook("PreToolUse", {**base, "toolCall": {"name": "view_file"}}), observed_at=int((now - 8) * 1000))
+    row, = state.statuses()
+    assert (row.session_id, row.mode) == (conv, AgentMode.TOOL_RUNNING)
+
+    state.submit(antigravity_hook("Stop", {**base, "terminationReason": "model_stop", "fullyIdle": True}), observed_at=int((now - 3) * 1000))
+    add(log, [acp_request_line(now - 2, "session/prompt", "succeeded")])
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-1", "pt-1", 1, "completed", iso_at(now - 10), iso_at(now - 2))],
+    )
+    t3.poll(now=now)
+
+    row, = state.statuses()
+    assert (row.provider, row.session_id, row.mode) == ("antigravity", conv, AgentMode.COMPLETED)
+    assert row.t3_link == "t3code://threads/environment/thread"
+    snapshot = monitor.snapshot()
+    assert snapshot.aggregate.mode == AgentMode.COMPLETED
+    assert snapshot.aggregate.active_count == 0
+
+
+@pytest.mark.parametrize(("tool_call", "initial_mode"), [
+    ({"name": "view_file"}, AgentMode.TOOL_RUNNING),
+    ({"name": "ask_question", "args": {"questions": [{"question": "Continue?"}]}}, AgentMode.WAITING_FOR_INPUT),
+])
+def test_t3_antigravity_acp_interrupted_run_transitions_to_idle_and_recovers(source, monkeypatch, tool_call, initial_mode):
+    from sidepulse.program_presentation import ProgramMonitor
+
+    t3, log, state = source
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(t3.home / "config"))
+    monitor = ProgramMonitor(state)
+    now = time.time()
+    conv = "ag-conv-interrupted"
+    base = {
+        "conversationId": conv,
+        "workspacePaths": ["/work/project"],
+        "transcriptPath": f"/a/antigravity-cli/brain/{conv}/log",
+    }
+
+    add(log, [acp_request_line(now - 10, "session/prompt", "started")])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 10),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "running", iso_at(now - 10), None)],
+    )
+    t3.poll(now=now)
+    state.submit(antigravity_hook("PreInvocation", {**base, "lastUserInput": "Run work"}), observed_at=int((now - 9) * 1000))
+    state.submit(antigravity_hook("PreToolUse", {**base, "toolCall": tool_call}), observed_at=int((now - 8) * 1000))
+    row, = state.statuses()
+    assert row.mode == initial_mode
+    assert monitor.snapshot().aggregate.active_count == 1
+
+    # Antigravity hooks stop mid-tool with no Stop hook; T3 logs prompt completion and records interrupted in statev2.
+    add(log, [acp_request_line(now - 4, "session/prompt", "succeeded")])
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(now - 10), iso_at(now - 4))],
+    )
+    t3.poll(now=now)
+
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")
+    assert state.pending_events("test")[-1][1]["status"]["state"] == "idle"
+    snapshot = monitor.snapshot()
+    assert snapshot.aggregate.mode == AgentMode.IDLE_READY
+    assert snapshot.aggregate.active_count == 0
+
+    # A subsequent turn transitions the same session back to Working.
+    add(log, [acp_request_line(now - 2, "session/prompt", "started")])
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-2", "pt-1", 2, "running", iso_at(now - 2), None)],
+    )
+    t3.poll(now=now)
+    resumed, = state.statuses()
+    assert resumed.agent_id == row.agent_id
+    assert resumed.mode == AgentMode.WORKING
+    assert monitor.snapshot().aggregate.active_count == 1
+
+
+def test_t3_acp_overlapping_prompts_stay_working_until_all_finish(source):
+    t3, log, state = source
+    now = time.time()
+
+    add(log, [acp_request_line(now - 10, "session/prompt", "started")])
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.WORKING
+
+    add(log, [acp_request_line(now - 8, "session/prompt", "started")])
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.WORKING
+
+    add(log, [acp_request_line(now - 6, "session/prompt", "succeeded")])
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.WORKING
+
+    add(log, [acp_request_line(now - 4, "session/prompt", "succeeded")])
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.COMPLETED
+
+
+def test_t3_acp_session_close_and_newer_running_turn_ignore_older_v2_rows(source):
+    t3, log, state = source
+    now = time.time()
+    conv = "ag-conv-order"
+
+    # Turn 1 ended as interrupted in statev2.sqlite.
+    add(log, [
+        acp_request_line(now - 20, "session/prompt", "started"),
+        acp_request_line(now - 15, "session/prompt", "succeeded"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 20),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(now - 20), iso_at(now - 15))],
+    )
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.IDLE_READY
+
+    # A newer running turn in events.log must not be clobbered by the older interrupted row in statev2.sqlite.
+    add(log, [acp_request_line(now - 5, "session/prompt", "started")])
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.WORKING
+
+    # session/close clears the live session and is not resurrected by older statev2.sqlite turn rows.
+    add(log, [acp_request_line(now - 2, "session/close", "succeeded")])
+    t3.poll(now=now)
+    assert not state.statuses()
+    closed, = state.statuses(include_closed=True)
+    assert (closed.session_id, closed.stale, closed.event_name) == (conv, True, "SessionClosed")
+    assert state.pending_events("phone")[-1][1]["status"]["state"] == "clear"
+
+    # Even if statev2.sqlite is updated with an older turn row, the closed session stays cleared.
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-2", "pt-1", 2, "running", iso_at(now - 5), None)],
+    )
+    t3.poll(now=now)
+    assert not state.statuses()
+
+
+def test_t3_grok_acp_failed_prompt_distinguishes_interrupt_from_error(source):
+    t3, log, state = source
+    now = time.time()
+
+    add(log, [
+        acp_request_line(now - 8, "session/prompt", "started", provider="grok", thread="grok-interrupt"),
+        acp_request_line(now - 6, "session/prompt", "failed", provider="grok", thread="grok-interrupt", errorTag="Interrupt"),
+        acp_request_line(now - 5, "session/prompt", "started", provider="grok", thread="grok-error"),
+        acp_request_line(now - 3, "session/prompt", "failed", provider="grok", thread="grok-error", errorTag="ProviderError"),
+        acp_request_line(now - 4, "session/prompt", "started", provider="grok", thread="grok-error-plain"),
+        acp_request_line(now - 2, "session/prompt", "failed", provider="grok", thread="grok-error-plain"),
+    ])
+    t3.poll(now=now)
+
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert set(rows) == {"grok-interrupt", "grok-error", "grok-error-plain"}
+    assert (rows["grok-interrupt"].provider, rows["grok-interrupt"].mode, rows["grok-interrupt"].event_name) == (
+        "grok", AgentMode.IDLE_READY, "turn.interrupted",
+    )
+    assert (rows["grok-error"].provider, rows["grok-error"].mode, rows["grok-error"].event_name) == (
+        "grok", AgentMode.BLOCKED_ERROR, "turn.aborted",
+    )
+    assert (rows["grok-error-plain"].provider, rows["grok-error-plain"].mode, rows["grok-error-plain"].event_name) == (
+        "grok", AgentMode.BLOCKED_ERROR, "turn.aborted",
+    )
+
+
+def test_t3_antigravity_log_only_fallback_merges_via_t3_link_without_statev2(source, monkeypatch):
+    from sidepulse.program_presentation import ProgramMonitor
+
+    t3, log, state = source
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(t3.home / "config"))
+    monitor = ProgramMonitor(state)
+    now = time.time()
+    conv = "ag-conv-logonly"
+    link = "t3code://threads/environment/thread"
+    base = {
+        "conversationId": conv,
+        "workspacePaths": ["/work/project"],
+        "transcriptPath": f"/a/antigravity-cli/brain/{conv}/log",
+    }
+
+    assert not (t3.userdata / "statev2.sqlite").exists()
+    add(log, [acp_request_line(now - 10, "session/prompt", "started")])
+    t3.poll(now=now)
+    initial, = state.statuses()
+    assert (initial.provider, initial.mode, initial.t3_link) == ("antigravity", AgentMode.WORKING, link)
+
+    # Hook merges via t3_link (_scope_for_thread) even though statev2.sqlite is absent.
+    state.submit(
+        antigravity_hook("PreToolUse", {**base, "toolCall": {"name": "view_file"}}, t3_link=link),
+        observed_at=int((now - 8) * 1000),
+    )
+    merged, = state.statuses()
+    assert merged.agent_id == initial.agent_id
+    assert (merged.session_id, merged.mode, merged.t3_link) == (conv, AgentMode.TOOL_RUNNING, link)
+
+    # Follow-up hook without t3_link continues merging via the learned session_id.
+    state.submit(
+        antigravity_hook("PostToolUse", {**base, "toolCall": {"name": "view_file"}}),
+        observed_at=int((now - 7) * 1000),
+    )
+    assert len(state.statuses()) == 1
+    assert state.statuses()[0].mode == AgentMode.WORKING
+
+    # When session/prompt finishes in the log without a Stop hook, the merged session leaves Working.
+    add(log, [acp_request_line(now - 4, "session/prompt", "succeeded")])
+    t3.poll(now=now)
+    final, = state.statuses()
+    assert final.agent_id == initial.agent_id
+    assert (final.session_id, final.mode, final.t3_link) == (conv, AgentMode.COMPLETED, link)
+    assert monitor.snapshot().aggregate.active_count == 0
+
+
+def test_t3_acp_uses_unsanitized_thread_id_from_json_and_counts_files_read(source):
+    t3, _, state = source
+    now = time.time()
+    sanitized_log = t3.root / "events.mcp-launch-abc123.log"
+    unsanitized_thread = "mcp:launch:abc123"
+    conv = "ag-conv-mcp"
+
+    assert t3.diagnostics()["files_read"] == 0
+    add(sanitized_log, [
+        acp_request_line(now - 5, "session/prompt", "started", provider="antigravity", thread=unsanitized_thread),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-mcp", unsanitized_thread, "antigravity", iso_at(now - 5),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-mcp", "pt-mcp", 1, "running", iso_at(now - 5), None)],
+    )
+    t3.poll(now=now)
+
+    row, = state.statuses()
+    assert row.t3_link == "t3code://threads/environment/mcp%3Alaunch%3Aabc123"
+    assert row.session_id == conv
+    assert row.mode == AgentMode.WORKING
+    assert t3.diagnostics()["files_read"] == 1
+
+
+def test_t3_acp_quick_turn_does_not_inherit_previous_interrupted_v2_row(source):
+    t3, log, state = source
+    now = time.time()
+    conv = "ag-conv-quick"
+
+    add(log, [
+        acp_request_line(now - 20, "session/prompt", "started"),
+        acp_request_line(now - 15, "session/prompt", "succeeded"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 20),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(now - 20), iso_at(now - 15))],
+    )
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.IDLE_READY
+
+    # Turn 2 starts and succeeds within 5s of Turn 1's interrupted completion before statev2 catches up.
+    add(log, [
+        acp_request_line(now - 12, "session/prompt", "started"),
+        acp_request_line(now - 11, "session/prompt", "succeeded"),
+    ])
+    t3.poll(now=now)
+
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.COMPLETED, "turn.completed")
+
+
+def test_t3_acp_overlapping_prompt_not_closed_by_prior_v2_turn_completion(source):
+    t3, log, state = source
+    now = time.time()
+    conv = "ag-conv-overlap"
+
+    add(log, [
+        acp_request_line(now - 20, "session/prompt", "started"),
+        acp_request_line(now - 10, "session/prompt", "started"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 20),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "completed", iso_at(now - 20), iso_at(now - 8))],
+    )
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.WORKING
+
+    add(log, [
+        acp_request_line(now - 7, "session/prompt", "succeeded"),
+        acp_request_line(now - 4, "session/prompt", "succeeded"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-2", "pt-1", 2, "completed", iso_at(now - 10), iso_at(now - 4))],
+    )
+    t3.poll(now=now)
+    assert state.statuses()[0].mode == AgentMode.COMPLETED
+
+
+def test_t3_antigravity_acp_hook_without_t3_link_reconciles_after_delayed_native_id_and_interrupts(source, monkeypatch):
+    from sidepulse.program_presentation import ProgramMonitor
+
+    t3, log, state = source
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(t3.home / "config"))
+    monitor = ProgramMonitor(state)
+    now = time.time()
+    conv = "ag-conv-delayed-id"
+    link = "t3code://threads/environment/thread"
+    base = {
+        "conversationId": conv,
+        "workspacePaths": ["/work/project"],
+        "transcriptPath": f"/a/antigravity-cli/brain/{conv}/log",
+    }
+
+    add(log, [acp_request_line(now - 20, "session/prompt", "started")])
+    t3.poll(now=now)
+    placeholder, = state.statuses()
+    assert (placeholder.session_id, placeholder.t3_link, placeholder.mode) == (None, link, AgentMode.WORKING)
+
+    state.submit(
+        antigravity_hook("PreToolUse", {**base, "toolCall": {"name": "view_file"}}),
+        observed_at=int((now - 15) * 1000),
+    )
+
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 20),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "running", iso_at(now - 20), None)],
+    )
+    t3.poll(now=now)
+
+    merged, = state.statuses()
+    assert (merged.session_id, merged.t3_link, merged.mode) == (conv, link, AgentMode.TOOL_RUNNING)
+
+    add(log, [acp_request_line(now - 5, "session/prompt", "succeeded")])
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(now - 20), iso_at(now - 5))],
+    )
+    t3.poll(now=now)
+
+    final, = state.statuses()
+    assert (final.session_id, final.t3_link, final.mode, final.event_name) == (
+        conv, link, AgentMode.IDLE_READY, "turn.interrupted",
+    )
+    assert monitor.snapshot().aggregate.active_count == 0
+
+
+def test_t3_acp_overlapping_prompt_stays_working_after_first_finishes_and_ignores_stale_v2(source):
+    t3, log, state = source
+    now = time.time()
+    conv = "ag-conv-overlap-race"
+
+    # Prompt 1 starts (t-25), Prompt 2 overlaps (t-15), then Prompt 1 finishes (t-5) while Prompt 2 is still running.
+    add(log, [
+        acp_request_line(now - 25, "session/prompt", "started"),
+        acp_request_line(now - 15, "session/prompt", "started"),
+        acp_request_line(now - 5, "session/prompt", "succeeded"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 25),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(now - 25), iso_at(now - 5))],
+    )
+    t3.poll(now=now)
+    row, = state.statuses()
+    assert (row.session_id, row.mode) == (conv, AgentMode.WORKING)
+
+    # Prompt 2 finishes within 5s of Turn 1's completion before statev2 writes Turn 2:
+    # Turn 2 must keep its own log outcome instead of inheriting Turn 1's interrupted row.
+    add(log, [acp_request_line(now - 3, "session/prompt", "succeeded")])
+    t3.poll(now=now)
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.COMPLETED, "turn.completed")
+
+    # Once statev2 writes Turn 2, its actual outcome reconciles cleanly.
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-2", "pt-1", 2, "interrupted", iso_at(now - 15), iso_at(now - 3))],
+    )
+    t3.poll(now=now)
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")
+
+
+def test_t3_acp_retries_v2_read_after_transient_sqlite_error_without_mtime_change(source, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    t3, log, state = source
+    now = time.time()
+    conv = "ag-conv-retry"
+
+    # Missing v2 schema ("no such table") falls back cleanly without setting self.retry.
+    with closing(sqlite3.connect(t3.userdata / "statev2.sqlite")) as db:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS unrelated (id INTEGER PRIMARY KEY)")
+    add(log, [
+        acp_request_line(now - 10, "session/prompt", "started"),
+        acp_request_line(now - 4, "session/prompt", "succeeded"),
+    ])
+    t3.poll(now=now)
+    assert t3.retry is False
+    assert state.statuses()[0].mode == AgentMode.COMPLETED
+
+    # Write real v2 state, then inject one transient "database is locked" error on the next poll.
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 10),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(now - 10), iso_at(now - 4))],
+    )
+
+    real_connect = sqlite3.connect
+    failed_once = False
+
+    class FaultOnceConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, params=()):
+            nonlocal failed_once
+            if not failed_once and "orchestration_v2_projection_provider_threads" in sql:
+                failed_once = True
+                raise sqlite3.OperationalError("database is locked")
+            return self._conn.execute(sql, params)
+
+        def close(self):
+            return self._conn.close()
+
+    monkeypatch.setattr(
+        "sidepulse.t3code.sqlite3.connect",
+        lambda *args, **kwargs: FaultOnceConnection(real_connect(*args, **kwargs)),
+    )
+
+    t3.poll(now=now)
+    assert failed_once is True
+    assert t3.retry is True
+    assert state.statuses()[0].mode == AgentMode.COMPLETED
+
+    # Next poll has no file/db mtime change, yet retries and applies the interrupted state.
+    t3.poll(now=now)
+    assert t3.retry is False
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")
+    reconciled_seq = row.seq
+    events_before = list(state.pending_events("phone"))
+
+    # A transient lock after reconciliation (triggered by another thread update) must NOT flicker back to COMPLETED.
+    failed_once = False
+    other_log = t3.root / "events.other.log"
+    add(other_log, [acp_request_line(now - 2, "session/prompt", "started", thread="other")])
+    t3.poll(now=now)
+    assert failed_once is True
+    assert t3.retry is True
+    rows = {r.t3_link.rsplit("/", 1)[-1]: r for r in state.statuses()}
+    assert (rows["thread"].mode, rows["thread"].event_name, rows["thread"].seq) == (
+        AgentMode.IDLE_READY, "turn.interrupted", reconciled_seq,
+    )
+    events_after = list(state.pending_events("phone"))
+    assert len(events_after) == len(events_before) + 1
+    assert events_after[-1][1]["context"]["t3_link"].endswith("/other")
+
+    t3.poll(now=now)
+    assert t3.retry is False
+    rows = {r.t3_link.rsplit("/", 1)[-1]: r for r in state.statuses()}
+    assert (rows["thread"].mode, rows["thread"].event_name, rows["thread"].seq) == (
+        AgentMode.IDLE_READY, "turn.interrupted", reconciled_seq,
+    )
+
+
+def test_t3_acp_spanning_overlap_turn_reconciles_interrupt(source):
+    t3, log, state = source
+    now = time.time()
+    conv = "ag-conv-spanning"
+    t0, t1, t2 = now - 300, now - 60, now - 5
+
+    # Exact live overlap shape: two session/prompt cycles collapse into a single spanning statev2 turn
+    # with minor negative start skew (-4ms).
+    add(log, [
+        acp_request_line(t0, "session/prompt", "started"),
+        acp_request_line(t1, "session/prompt", "started"),
+        acp_request_line(t1 + 0.022, "session/prompt", "succeeded"),
+        acp_request_line(t2, "session/prompt", "succeeded"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(t0),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(t0 - 0.004), iso_at(t2))],
+    )
+    t3.poll(now=now)
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")
+
+    # A second spanning burst clears cleanly while keeping Burst 1's stale row excluded if Burst 2 succeeds quickly.
+    b2_t0, b2_t1, b2_t2 = now - 3, now - 2, now - 1
+    add(log, [
+        acp_request_line(b2_t0, "session/prompt", "started"),
+        acp_request_line(b2_t1, "session/prompt", "started"),
+        acp_request_line(b2_t1 + 0.02, "session/prompt", "succeeded"),
+        acp_request_line(b2_t2, "session/prompt", "succeeded"),
+    ])
+    t3.poll(now=now)
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.COMPLETED, "turn.completed")
+
+    write_v2_state(
+        t3.userdata,
+        turns=[("turn-2", "pt-1", 2, "interrupted", iso_at(b2_t0 - 0.005), iso_at(b2_t2))],
+    )
+    t3.poll(now=now)
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")
+
+
+def test_t3_acp_restart_and_cancelled_status_prevent_orphaned_prompt_count(source):
+    t3, log, state = source
+    now = time.time()
+
+    # Orphaned prompt start before session restart/load resets cleanly instead of getting stuck Working.
+    add(log, [
+        acp_request_line(now - 20, "session/prompt", "started", thread="restart-thread"),
+        acp_request_line(now - 10, "session/load", "started", thread="restart-thread"),
+        acp_request_line(now - 8, "session/prompt", "started", thread="restart-thread"),
+        acp_request_line(now - 4, "session/prompt", "succeeded", thread="restart-thread"),
+    ])
+
+    # Cancelled prompt status maps to idle/turn.interrupted and decrements active_prompts.
+    add(log, [
+        acp_request_line(now - 10, "session/prompt", "started", thread="cancel-thread"),
+        acp_request_line(now - 6, "session/prompt", "cancelled", thread="cancel-thread"),
+    ])
+
+    # Missing JSON threadId must not fall back to the sanitized log filename.
+    no_thread_log = t3.root / "events.mcp-launch-missing-id.log"
+    date = iso_at(now - 5)
+    no_thread_packet = {
+        "event": {
+            "kind": "request",
+            "provider": "antigravity",
+            "createdAt": date,
+            "payload": {"method": "session/prompt", "status": "started"},
+        },
+    }
+    add(no_thread_log, [f"[{date}] NTIVE: {json.dumps(no_thread_packet)}\n"])
+
+    # session/new alone must not inflate files_read or create an active session.
+    init_only_log = t3.root / "events.init-only.log"
+    add(init_only_log, [acp_request_line(now - 5, "session/new", "started", thread="init-only")])
+
+    t3.poll(now=now)
+
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert set(rows) == {"restart-thread", "cancel-thread"}
+    assert rows["restart-thread"].mode == AgentMode.COMPLETED
+    assert (rows["cancel-thread"].mode, rows["cancel-thread"].event_name) == (
+        AgentMode.IDLE_READY, "turn.interrupted",
+    )
+    assert t3.diagnostics()["files_read"] == 1
+
+    # Subsequent prompt on cancel-thread finishes cleanly without leftover active_prompts.
+    add(log, [
+        acp_request_line(now - 3, "session/prompt", "started", thread="cancel-thread"),
+        acp_request_line(now - 1, "session/prompt", "succeeded", thread="cancel-thread"),
+    ])
+    t3.poll(now=now)
+    rows = {row.t3_link.rsplit("/", 1)[-1]: row for row in state.statuses()}
+    assert rows["cancel-thread"].mode == AgentMode.COMPLETED
+
+
+def test_t3_acp_reconciles_with_statev2_before_merging_with_canon(source):
+    t3, log, state = source
+    now = time.time()
+    conv = "ag-conv-canon-race"
+
+    # Both CANON turn.completed and ACP session/prompt succeeded sit at now - 5,
+    # while statev2.sqlite records interrupted +5ms later.
+    add(log, [
+        acp_request_line(now - 10, "session/prompt", "started", provider="antigravity", thread="thread"),
+        acp_request_line(now - 5, "session/prompt", "succeeded", provider="antigravity", thread="thread"),
+        line(now - 5, "turn.completed", provider="antigravity", thread="thread"),
+    ])
+    write_v2_state(
+        t3.userdata,
+        threads=[("pt-1", "thread", "antigravity", iso_at(now - 10),
+                  json.dumps({"nativeThreadRef": {"nativeId": conv}}))],
+        turns=[("turn-1", "pt-1", 1, "interrupted", iso_at(now - 10), iso_at(now - 4.995))],
+    )
+    t3.poll(now=now)
+
+    row, = state.statuses()
+    assert (row.session_id, row.mode, row.event_name) == (conv, AgentMode.IDLE_READY, "turn.interrupted")

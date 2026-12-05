@@ -36,8 +36,11 @@ def normalize_payload(event: str | None, raw: dict[str, Any]) -> dict[str, Any] 
             payload.update(hook_event_name="PostToolUseFailure", error_details=raw["error"])
     elif event == "Stop":
         reason = raw.get("terminationReason")
-        if raw.get("error") or reason in {"error", "max_steps_exceeded"}:
+        normalized_reason = reason.strip().lower() if isinstance(reason, str) else ""
+        if raw.get("error") or normalized_reason in {"error", "max_steps_exceeded"}:
             payload.update(hook_event_name="StopFailure", error_details=raw.get("error") or reason)
+        elif normalized_reason in {"user_canceled", "user_cancelled"}:
+            payload["hook_event_name"] = "Interrupt"
         elif raw.get("fullyIdle") is False:
             payload["sidepulse_status"] = "working"
     return payload
