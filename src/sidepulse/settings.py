@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .battery import DEFAULT_POWER_CHANGE_PREVIEW_SECONDS
 from .models import AgentMode
-from .session_actions import SESSION_OPEN_CHOICES, SESSION_OPEN_TERMINAL
+from .session_actions import SESSION_OPEN_CHOICES, SESSION_OPEN_TERMINAL, is_t3_origin
 
 
 TERMINAL_APP_TERMINAL = "terminal"
@@ -54,6 +55,11 @@ AGENT_ANIMATION_PURPLE_TIDE = "purple-tide"
 AGENT_ANIMATION_PURPLE_ATTENTION = "purple-attention"
 AGENT_ANIMATION_PURPLE_COMPLETE = "purple-complete"
 AGENT_ANIMATION_PURPLE_LID_OPEN = "purple-lid-open"
+AGENT_ANIMATION_NEON_IDLE = "neon-idle"
+AGENT_ANIMATION_NEON_ROLL = "neon-roll"
+AGENT_ANIMATION_NEON_ATTENTION = "neon-attention"
+AGENT_ANIMATION_NEON_COMPLETE = "neon-complete"
+AGENT_ANIMATION_NEON_LID_OPEN = "neon-lid-open"
 AGENT_ANIMATION_NIGHT_RIDER = "night-rider"
 AGENT_ANIMATION_LID_OPEN = "lid-open"
 AGENT_ANIMATION_LID_CLOSED = "lid-closed"
@@ -65,11 +71,13 @@ AGENT_ANIMATION_PROFILE_FORMAT = "sidepulse-animation-profile"
 AGENT_ANIMATION_PROFILE_VERSION = 1
 AGENT_ANIMATION_PROFILE_CYAN = "profile:cyan"
 AGENT_ANIMATION_PROFILE_EMBER = "profile:ember"
+AGENT_ANIMATION_PROFILE_NEON = "profile:neon"
 AGENT_ANIMATION_PROFILE_PURPLE = "profile:purple"
 AGENT_ANIMATION_BUILT_IN_PROFILE_IDS = frozenset(
     {
         AGENT_ANIMATION_PROFILE_CYAN,
         AGENT_ANIMATION_PROFILE_EMBER,
+        AGENT_ANIMATION_PROFILE_NEON,
         AGENT_ANIMATION_PROFILE_PURPLE,
     }
 )
@@ -93,6 +101,11 @@ AGENT_ANIMATION_BUILT_INS = (
     AGENT_ANIMATION_PURPLE_ATTENTION,
     AGENT_ANIMATION_PURPLE_COMPLETE,
     AGENT_ANIMATION_PURPLE_LID_OPEN,
+    AGENT_ANIMATION_NEON_IDLE,
+    AGENT_ANIMATION_NEON_ROLL,
+    AGENT_ANIMATION_NEON_ATTENTION,
+    AGENT_ANIMATION_NEON_COMPLETE,
+    AGENT_ANIMATION_NEON_LID_OPEN,
     AGENT_ANIMATION_NIGHT_RIDER,
     AGENT_ANIMATION_LID_OPEN,
     AGENT_ANIMATION_LID_CLOSED,
@@ -178,8 +191,7 @@ DEFAULT_LID_OPEN_ANIMATION_PROGRAM = "\n".join(
 )
 DEFAULT_LID_CLOSED_ANIMATION_SECONDS = 1.3
 DEFAULT_LID_OPEN_ANIMATION_SECONDS = 1.0
-DEFAULT_RECENT_SESSION_RETENTION_SECONDS = 48 * 60 * 60
-DEFAULT_IDLE_TIMEOUT_SECONDS = 60 * 60
+DEFAULT_SESSION_TIMEOUT_SECONDS = 60 * 60
 DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT = 20.0
 HISTORY_TIMEFRAME_1H_SECONDS = 60 * 60
 HISTORY_TIMEFRAME_6H_SECONDS = 6 * 60 * 60
@@ -274,9 +286,22 @@ def builtin_agent_animation_profiles() -> dict[str, AgentAnimationProfile]:
         ANIMATION_STATE_LID_OPEN: AGENT_ANIMATION_PURPLE_LID_OPEN,
         ANIMATION_STATE_LID_CLOSED: AGENT_ANIMATION_LID_CLOSED,
     }
+    neon = {
+        AgentMode.IDLE_READY.value: AGENT_ANIMATION_NEON_IDLE,
+        AgentMode.WORKING.value: AGENT_ANIMATION_NEON_ROLL,
+        AgentMode.TOOL_RUNNING.value: AGENT_ANIMATION_NEON_ROLL,
+        AgentMode.WAITING_FOR_INPUT.value: AGENT_ANIMATION_NEON_ATTENTION,
+        AgentMode.LONG_TASK_PROGRESS.value: AGENT_ANIMATION_NEON_ROLL,
+        AgentMode.BLOCKED_ERROR.value: AGENT_ANIMATION_NEON_ATTENTION,
+        AgentMode.COMPLETED.value: AGENT_ANIMATION_NEON_COMPLETE,
+        AgentMode.UNKNOWN.value: AGENT_ANIMATION_NEON_IDLE,
+        ANIMATION_STATE_LID_OPEN: AGENT_ANIMATION_NEON_LID_OPEN,
+        ANIMATION_STATE_LID_CLOSED: AGENT_ANIMATION_LID_CLOSED,
+    }
     return {
         AGENT_ANIMATION_PROFILE_CYAN: AgentAnimationProfile("Cyan", cyan),
         AGENT_ANIMATION_PROFILE_EMBER: AgentAnimationProfile("Ember", ember),
+        AGENT_ANIMATION_PROFILE_NEON: AgentAnimationProfile("Neon", neon),
         AGENT_ANIMATION_PROFILE_PURPLE: AgentAnimationProfile("Purple", purple),
     }
 
@@ -297,6 +322,53 @@ class DeviceDisplaySetting:
             "led_display": self.led_display,
             "brightness": self.brightness,
         }
+
+
+@dataclass(frozen=True)
+class DarkHours:
+    enabled: bool = False
+    start_minute: int = 0
+    end_minute: int = 390
+    weekdays: tuple[int, ...] = tuple(range(7))
+    allow_waiting: bool = False
+    allow_error: bool = False
+
+    def is_active(self, local_time: datetime | None = None) -> bool:
+        if not self.enabled:
+            return False
+        now = local_time or datetime.now()
+        minute = now.hour * 60 + now.minute
+        day = now.weekday()
+        if self.start_minute < self.end_minute:
+            return day in self.weekdays and self.start_minute <= minute < self.end_minute
+        # An overnight window belongs to its start day. Equal times span 24 hours.
+        if minute >= self.start_minute:
+            return day in self.weekdays
+        return minute < self.end_minute and (day - 1) % 7 in self.weekdays
+
+    def allows_alert(self, mode: AgentMode) -> bool:
+        return ((self.allow_waiting and mode == AgentMode.WAITING_FOR_INPUT)
+                or (self.allow_error and mode == AgentMode.BLOCKED_ERROR))
+
+    @classmethod
+    def from_dict(cls, data: object) -> "DarkHours":
+        if not isinstance(data, dict):
+            return cls()
+        defaults = cls()
+        def minute(key: str, default: int) -> int:
+            value = data.get(key)
+            return value if type(value) is int and 0 <= value < 1440 else default
+
+        days = data.get("weekdays")
+        return cls(
+            enabled=_bool_setting(data.get("enabled"), False),
+            start_minute=minute("start_minute", defaults.start_minute),
+            end_minute=minute("end_minute", defaults.end_minute),
+            weekdays=tuple(sorted({day for day in days if type(day) is int and 0 <= day < 7}))
+            if isinstance(days, (list, tuple)) else defaults.weekdays,
+            allow_waiting=_bool_setting(data.get("allow_waiting"), False),
+            allow_error=_bool_setting(data.get("allow_error"), False),
+        )
 
 
 @dataclass(frozen=True)
@@ -326,12 +398,16 @@ class AgentMonitorSettings:
     grok_session_open_action: str = SESSION_OPEN_TERMINAL
     session_terminal_app: str = TERMINAL_APP_TERMINAL
     custom_terminal_path: str = ""
-    recent_session_retention_seconds: float = DEFAULT_RECENT_SESSION_RETENTION_SECONDS
-    idle_timeout_seconds: float = DEFAULT_IDLE_TIMEOUT_SECONDS
+    session_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS
+    hide_sessions_on_exit: bool = False
+    t3code_enabled: bool = False
     sleep_prevention_min_battery_percent: float = DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
     history_timeframe_seconds: float = DEFAULT_HISTORY_TIMEFRAME_SECONDS
     setup_screen_completed: bool = False
     show_menu_bar_icon: bool = True
+    phone_session_sync: dict[str, bool] = field(default_factory=dict)
+    antigravity_access_explained: bool = False
+    dark_hours: DarkHours = field(default_factory=DarkHours)
 
     def transcript_enabled(self, provider: str) -> bool:
         if provider == "codex":
@@ -339,6 +415,9 @@ class AgentMonitorSettings:
         if provider == "claude":
             return self.claude_transcripts_enabled
         return False
+
+    def with_t3code_monitoring(self, enabled: bool) -> "AgentMonitorSettings":
+        return replace(self, t3code_enabled=enabled)
 
     def with_transcript_provider(self, provider: str, enabled: bool) -> "AgentMonitorSettings":
         if provider == "codex":
@@ -357,6 +436,12 @@ class AgentMonitorSettings:
             if device.device_id == device_id:
                 return device.led_display
         return self.led_display
+
+    def sync_sessions_to_phone(self, link_id: str) -> bool:
+        return self.phone_session_sync.get(link_id, True)
+
+    def with_phone_session_sync(self, link_id: str, enabled: bool) -> "AgentMonitorSettings":
+        return replace(self, phone_session_sync={**self.phone_session_sync, link_id: bool(enabled)})
 
     def brightness_for_device(self, device_id: str) -> int:
         for device in self.devices:
@@ -473,6 +558,9 @@ class AgentMonitorSettings:
             )
             if action in SESSION_OPEN_CHOICES:
                 return action
+            if is_t3_origin(origin):
+                action = self.session_open_preferences.get("t3code")
+                return action if action in SESSION_OPEN_CHOICES else None
 
         if provider_key == "grok":
             action = self.grok_session_open_action
@@ -500,25 +588,27 @@ class AgentMonitorSettings:
         return replace(self, session_open_preferences=preferences)
 
     def with_provider_session_open_action(
-        self, provider: str, action: str
+        self, provider: str, action: str | None
     ) -> "AgentMonitorSettings":
-        """Set the provider-wide opener and discard older per-origin overrides."""
-        if action not in SESSION_OPEN_CHOICES:
+        """Set the provider-wide opener, using None to restore automatic selection."""
+        if action is not None and action not in SESSION_OPEN_CHOICES:
             raise ValueError(f"Unknown session open action: {action}")
         provider_key = provider.lower()
         prefix = f"origin:{provider_key}:"
         preferences = {
             key: value
             for key, value in self.session_open_preferences.items()
-            if key != provider_key and not key.startswith(prefix)
+            if key != provider_key
+            and (not key.startswith(prefix) or is_t3_origin(key[len(prefix):].replace("_", " ")))
         }
         if provider_key == "grok":
             return replace(
                 self,
                 session_open_preferences=preferences,
-                grok_session_open_action=action,
+                grok_session_open_action=action or SESSION_OPEN_TERMINAL,
             )
-        preferences[provider_key] = action
+        if action is not None:
+            preferences[provider_key] = action
         return replace(self, session_open_preferences=preferences)
 
     def with_session_terminal(
@@ -774,23 +864,11 @@ class AgentMonitorSettings:
     def with_virtual_status_device(self, enabled: bool) -> "AgentMonitorSettings":
         return replace(self, virtual_status_device_enabled=bool(enabled))
 
-    def with_agent_list_timing(
-        self,
-        *,
-        recent_session_retention_seconds: float | None = None,
-        idle_timeout_seconds: float | None = None,
-    ) -> "AgentMonitorSettings":
-        retention = self.recent_session_retention_seconds
-        idle_timeout = self.idle_timeout_seconds
-        if recent_session_retention_seconds is not None:
-            retention = normalize_seconds_setting(recent_session_retention_seconds)
-        if idle_timeout_seconds is not None:
-            idle_timeout = normalize_seconds_setting(idle_timeout_seconds)
-        return replace(
-            self,
-            recent_session_retention_seconds=retention,
-            idle_timeout_seconds=idle_timeout,
-        )
+    def with_hide_sessions_on_exit(self, enabled: bool) -> "AgentMonitorSettings":
+        return replace(self, hide_sessions_on_exit=enabled)
+
+    def with_session_timeout(self, seconds: float) -> "AgentMonitorSettings":
+        return replace(self, session_timeout_seconds=normalize_seconds_setting(seconds))
 
     def with_sleep_prevention_battery_safeguard(self, percent: float) -> "AgentMonitorSettings":
         return replace(
@@ -805,6 +883,10 @@ class AgentMonitorSettings:
         return {
             "led_display": self.led_display,
             "show_menu_bar_icon": self.show_menu_bar_icon,
+            "dark_hours": {**asdict(self.dark_hours), "weekdays": list(self.dark_hours.weekdays)},
+            "antigravity_access_explained": self.antigravity_access_explained,
+            "t3code_enabled": self.t3code_enabled,
+            "phone_session_sync": dict(sorted(self.phone_session_sync.items())),
             "devices": [device.to_dict() for device in self.devices],
             "sleep_prevention_policy": self.sleep_prevention_policy,
             "virtual_status_device_enabled": self.virtual_status_device_enabled,
@@ -827,8 +909,8 @@ class AgentMonitorSettings:
                 "custom_path": self.custom_terminal_path,
             },
             "agent_list": {
-                "recent_session_retention_seconds": self.recent_session_retention_seconds,
-                "idle_timeout_seconds": self.idle_timeout_seconds,
+                "session_timeout_seconds": self.session_timeout_seconds,
+                "hide_sessions_on_exit": self.hide_sessions_on_exit,
             },
             "sleep_prevention": {
                 "min_battery_percent": self.sleep_prevention_min_battery_percent,
@@ -904,6 +986,13 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
     if not isinstance(agent_list, dict):
         agent_list = {}
 
+    session_timeout = DEFAULT_SESSION_TIMEOUT_SECONDS
+    # If both legacy fields exist, carry over the cutoff that governed active sessions.
+    for key in ("recent_session_retention_seconds", "idle_timeout_seconds", "session_timeout_seconds"):
+        session_timeout = _nonnegative_float_setting(
+            agent_list.get(key, data.get(key)), session_timeout,
+        )
+
     sleep_prevention = data.get("sleep_prevention")
     if not isinstance(sleep_prevention, dict):
         sleep_prevention = {}
@@ -948,8 +1037,17 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
             )
         }
     )
+    phone_session_sync = data.get("phone_session_sync")
+    if not isinstance(phone_session_sync, dict):
+        phone_session_sync = {}
     return AgentMonitorSettings(
+        antigravity_access_explained=_bool_setting(data.get("antigravity_access_explained"), False),
+        dark_hours=DarkHours.from_dict(data.get("dark_hours")),
         show_menu_bar_icon=_bool_setting(data.get("show_menu_bar_icon"), True),
+        phone_session_sync={
+            key: value for key, value in phone_session_sync.items()
+            if isinstance(key, str) and isinstance(value, bool)
+        },
         codex_transcripts_enabled=_bool_setting(transcript.get("codex"), False),
         claude_transcripts_enabled=_bool_setting(transcript.get("claude"), False),
         led_display=led_display,
@@ -988,17 +1086,9 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
         grok_session_open_action=grok_session_open_action,
         session_terminal_app=normalize_terminal_app(terminal.get("app")),
         custom_terminal_path=_string_setting(terminal.get("custom_path")),
-        recent_session_retention_seconds=_nonnegative_float_setting(
-            agent_list.get(
-                "recent_session_retention_seconds",
-                data.get("recent_session_retention_seconds"),
-            ),
-            DEFAULT_RECENT_SESSION_RETENTION_SECONDS,
-        ),
-        idle_timeout_seconds=_nonnegative_float_setting(
-            agent_list.get("idle_timeout_seconds", data.get("idle_timeout_seconds")),
-            DEFAULT_IDLE_TIMEOUT_SECONDS,
-        ),
+        session_timeout_seconds=session_timeout,
+        hide_sessions_on_exit=_bool_setting(agent_list.get("hide_sessions_on_exit"), False),
+        t3code_enabled=_bool_setting(data.get("t3code_enabled"), False),
         sleep_prevention_min_battery_percent=normalize_percent_setting(
             sleep_prevention.get(
                 "min_battery_percent",

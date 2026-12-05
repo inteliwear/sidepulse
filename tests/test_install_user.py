@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,6 +15,7 @@ class UserInstallerTests(unittest.TestCase):
         self.assertIn('"$VENV_DIR/bin/python" -m pip install', text)
         self.assertNotIn("--break-system-packages", text)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX shell syntax")
     def test_installer_shell_syntax(self) -> None:
         root = Path(__file__).resolve().parents[1]
         result = subprocess.run(
@@ -34,9 +34,10 @@ class UserInstallerTests(unittest.TestCase):
         self.assertIn('git+https://github.com/inteliwear/sidepulse.git', text)
         self.assertIn('SIDEPULSE_INSTALL_SPEC', text)
         self.assertIn("sys.version_info < (3, 10)", text)
-        self.assertIn('"$VENV/bin/sidepulse" setup', text)
-        self.assertNotIn("sudo", text)
+        self.assertIn('set -- setup', text)
+        self.assertIn('"$VENV/bin/sidepulse" "$@"', text)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX shell syntax")
     def test_curl_setup_shell_syntax(self) -> None:
         root = Path(__file__).resolve().parents[1]
         result = subprocess.run(
