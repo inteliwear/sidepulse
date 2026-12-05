@@ -42,6 +42,7 @@ FRAME_RATE = 60.0
 FRAME_INTERVAL = 1.0 / FRAME_RATE
 IDLE_FRAME_RATE = 12.0
 IDLE_FRAME_INTERVAL = 1.0 / IDLE_FRAME_RATE
+COMPACT_PREVIEW_RESTART_GAP_MS = 1000
 
 
 def monotonic_ms() -> int:
@@ -246,6 +247,7 @@ class VirtualLedView(NSView):
             self.state = LedDisplayState.IDLE
             self.brightness = 255
             self.started_at = time.monotonic()
+            self.last_preview_frame_ms = None
             self.fixed_colors = None
             self.current_program = None
             self.rendered_program = None
@@ -303,7 +305,9 @@ class VirtualLedView(NSView):
         self.started_at = time.monotonic()
         if self._ensure_wasm_controller():
             try:
-                self.wasm_controller.parse(self.rendered_program, monotonic_ms())
+                now_ms = monotonic_ms()
+                self.wasm_controller.parse(self.rendered_program, now_ms)
+                self.last_preview_frame_ms = now_ms
                 self.wasm_error = None
             except Exception as exc:
                 self.wasm_error = str(exc)
@@ -343,7 +347,19 @@ class VirtualLedView(NSView):
             return self.fixed_colors
         if self.current_program is not None and self._ensure_wasm_controller():
             try:
-                pixels = self.wasm_controller.step(monotonic_ms())
+                now_ms = monotonic_ms()
+                if (
+                    self.compact_preview
+                    and self.last_preview_frame_ms is not None
+                    and now_ms - self.last_preview_frame_ms > COMPACT_PREVIEW_RESTART_GAP_MS
+                ):
+                    # Hidden views stop drawing. Restart previews rather than
+                    # displaying the WASM engine's bounded catch-up batches.
+                    self.wasm_controller.reset(now_ms)
+                    self.wasm_controller.parse(self.rendered_program, now_ms)
+                pixels = self.wasm_controller.step(now_ms)
+                if self.compact_preview:
+                    self.last_preview_frame_ms = now_ms
                 self.wasm_error = None
                 return [
                     (

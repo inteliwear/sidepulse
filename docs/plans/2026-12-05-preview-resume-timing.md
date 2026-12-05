@@ -42,6 +42,36 @@ Use a separate test module to avoid their existing UI-test file claims.
 5. Run the relevant AppKit tests and configured validation, inspect secrets
    and the final diff, push, and mark the PR ready when required checks pass.
 
+## Outcome
+
+2026-12-05 — [PR #109](https://github.com/inteliwear/sidepulse/pull/109)
+implements the preview-only restart. The 17 real AppKit/WASM tests include
+settings, dropdowns, the editor, delayed first draws, eight-hour/day-long
+pauses, repeated pauses, uninterrupted/short-gap playback, noncompact device
+playback, and fixed battery colors. Twelve regression cases failed before
+the change; all 17 pass afterward.
+
+The local suite passed with 1,408 tests and 615 subtests, 30 skips, and eight
+existing Python 3.14 `forkpty` deprecation warnings in setup tests. Clean-room
+installation tests were omitted because package dependencies are unchanged.
+The test environment needs the worktree Python on `PATH` and the existing
+signing key selected for disposable Git fixtures; signing stays enabled.
+`git diff --check` passes, and PR #88's renderer patch applies cleanly to the
+modified module.
+
+Deviation: synthetic light/dark before/after screenshots and six-second
+recordings are attached directly to the PR rather than committed under
+`docs/testing/`. They render actual AppKit/WASM preview frames with an
+eight-hour simulated drawing pause at 60 Hz (recordings encoded at 30 Hz),
+640 × 180 pt at 2× scale, on macOS 27.2 arm64 / Python 3.14.6 / PyObjC 13.1.
+The baseline is upstream revision `4ebe1a3849c8098b87e7ef9436d9d2f875df8e46`.
+No personal application screenshots or logs are included.
+
+Remaining readiness gate: upstream Actions reports `action_required` for
+fork-workflow approval. A maintainer must approve the workflows; after checks
+pass, mark the PR ready and update this plan to `Implemented`. The installed
+application and running services have not been changed.
+
 ## ⚠️ Attention and behavior changes
 
 > [!IMPORTANT]
@@ -53,3 +83,7 @@ Use a separate test module to avoid their existing UI-test file claims.
 > 🟣 VISUAL QA — Review the simulated hidden-time recording. Evidence uses
 > deterministic elapsed-time jumps in real AppKit/WASM views, not an actual
 > eight-hour wait or personal application screenshots.
+
+> [!WARNING]
+> 🟠 WARNING — Upstream CI has not run because fork workflows await maintainer
+> approval. Local validation is green; the PR remains draft until CI passes.
