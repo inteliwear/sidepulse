@@ -32,6 +32,8 @@ dependencies = [
     "pywinpty>=3.1.2,<4; sys_platform == 'win32'",
     "libusb-package>=1.0.26,<2",
     "watchdog>=6,<7",
+    "tomlkit>=0.15.2,<1",
+    "tomli>=2; python_version < '3.11'",
     "qrcode>=8,<9",
     "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
@@ -52,8 +54,6 @@ status-bar = []
 reply-classifier = ["mlx-lm>=0.24,<1"]
 test = [
     "pytest>=7",
-    # tests/test_packaging.py reads pyproject.toml; tomllib is 3.11+.
-    "tomli>=2; python_version < '3.11'",
 ]
 
 [project.scripts]
@@ -66,7 +66,7 @@ where = ["src"]
 include = ["sidepulse*", "agent_monitor*", "sidepulse_cli*"]
 
 [tool.setuptools.package-data]
-"sidepulse.resources" = ["sd_eject_guard.c", "magsafe.c", "sdled.wasm", "animations/*.LED"]
+"sidepulse.resources" = ["sd_eject_guard.c", "magsafe.c", "sdled.wasm", "open_antigravity.js", "SidePulse.icns", "animations/*.LED", "opencode/*.ts", "herdr/*.toml", "herdr/*.sh"]
 
 [tool.setuptools_scm]
 fallback_version = "0"

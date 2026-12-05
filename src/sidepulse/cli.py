@@ -27,16 +27,20 @@ from .device_writer import (
 )
 from .hook import hook_log_main
 from .install import (
+    configure_t3code_monitoring,
+    configure_antigravity_hooks,
     install_claude_hooks,
     install_codex_hooks,
     install_cursor_hooks,
     install_grok_hooks,
     install_junie_hooks,
+    install_opencode_plugin,
     uninstall_claude_hooks,
     uninstall_codex_hooks,
     uninstall_cursor_hooks,
     uninstall_grok_hooks,
     uninstall_junie_hooks,
+    uninstall_opencode_plugin,
 )
 from .links import (
     IOSLink,
@@ -66,7 +70,8 @@ from .lid_sleep import (
 )
 from .models import AgentStatus
 from .providers import (
-    HOOK_PROVIDERS,
+    AGENT_INTEGRATIONS,
+    LOG_HOOK_PROVIDERS,
     detect_provider_configs,
     default_log_path,
 )
@@ -126,9 +131,18 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
                       help="Command and its arguments; -- is optional.")
     wrap.set_defaults(func=cmd_wrap)
 
+    herdr = subparsers.add_parser("herdr", help="Use the SidePulse plugin for the Herdr terminal multiplexer.")
+    herdr_commands = herdr.add_subparsers(dest="herdr_command", required=True)
+    herdr_commands.add_parser("sync", help="Reconcile agent status when invoked by Herdr.")
+    herdr.set_defaults(func=cmd_herdr)
+
     version = subparsers.add_parser("version", help="Print the installed SidePulse version.")
     version.set_defaults(func=cmd_version)
     update = subparsers.add_parser("update", help="Update using the one-command setup installer.")
+    update.add_argument(
+        "--headless", action="store_true",
+        help="Update all available components without prompting.",
+    )
     update.add_argument(
         "--dry-run", action="store_true",
         help="Show the setup command without downloading or changing anything.",
@@ -156,27 +170,45 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     doctor.set_defaults(func=cmd_doctor)
     setup = subparsers.add_parser(
         "setup",
-        help="Install agent hooks and, on macOS, start the status-bar app.",
+        help="Set up agent integrations and start SidePulse.",
     )
-    setup.add_argument(
+    agent_selection = setup.add_mutually_exclusive_group()
+    agent_selection.add_argument(
         "provider",
-        choices=("all", *HOOK_PROVIDERS),
+        choices=("all", *AGENT_INTEGRATIONS),
         nargs="?",
         default="all",
-        help="Agent hooks to install. Default: all.",
+        help="Agent integration to enable. Default: all integrations.",
+    )
+    agent_selection.add_argument(
+        "--agent",
+        choices=AGENT_INTEGRATIONS,
+        action="append",
+        help="Select one agent integration. Repeat for multiple agents.",
     )
     setup.add_argument("--log-dir", type=Path, help="Directory for provider JSONL files.")
     setup.add_argument("--codex-log", type=Path, help="Codex JSONL log path.")
     setup.add_argument("--claude-log", type=Path, help="Claude JSONL log path.")
     setup.add_argument("--grok-log", type=Path, help="Grok JSONL log path.")
     setup.add_argument("--cursor-log", type=Path, help="Cursor JSONL log path.")
+    setup.add_argument("--antigravity-log", type=Path, help="Antigravity JSONL log path.")
     setup.add_argument("--junie-log", type=Path, help="Junie JSONL log path.")
     setup.add_argument("--dry-run", action="store_true", help="Show what would change.")
+    setup.add_argument(
+        "--no-agent-monitor",
+        action="store_true",
+        help="Skip installing agent monitor hooks.",
+    )
     setup.add_argument(
         "--sd-eject-guard-scope",
         choices=("auto", "system", "user"),
         default="auto",
         help="Install the SD eject guard as a system service when possible, or as a user agent.",
+    )
+    setup.add_argument(
+        "--no-sd-eject-guard",
+        action="store_true",
+        help="Skip installing the SD card eject guard.",
     )
     setup.add_argument(
         "--no-status-bar",
@@ -220,10 +252,11 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     )
     service.add_argument(
         "service_command",
-        choices=("start", "stop", "status", "run"),
+        choices=("start", "stop", "status", "run", "scan-t3"),
         nargs="?",
         default="status",
     )
+    service.add_argument("--socket", type=Path, help=argparse.SUPPRESS)
     service.set_defaults(func=cmd_sidepulse_service)
 
     add_sidepulse_status_bar_parser(subparsers)
@@ -263,9 +296,9 @@ def add_sidepulse_delivery_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_hook_log_parser(subparsers: argparse._SubParsersAction) -> None:
     hook_log = subparsers.add_parser("hook-log", help="Internal hook logging entry point.")
-    hook_log.add_argument("--provider", choices=HOOK_PROVIDERS, required=True)
+    hook_log.add_argument("--provider", choices=LOG_HOOK_PROVIDERS, required=True)
     hook_log.add_argument("--log", type=Path, required=True)
-    hook_log.add_argument("--event", help="Provider-native lifecycle event name (used by cursor).")
+    hook_log.add_argument("--event", help="Provider-native lifecycle event name.")
     hook_log.set_defaults(func=cmd_hook_log)
 
 
@@ -963,8 +996,14 @@ def cmd_sidepulse_sdejectguard_logs(args: argparse.Namespace) -> int:
 def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
     if getattr(args, "uninstall", False):
         return cmd_uninstall(args)
-    results = install_hook_results(args)
-    print_install_results(results, dry_run=args.dry_run)
+    providers = selected_hook_providers(args)
+    if not args.no_agent_monitor:
+        try:
+            results = install_hook_results(args)
+        except ValueError as exc:
+            print(f"sidepulse: {exc}", file=sys.stderr)
+            return 1
+        print_install_results(results, dry_run=args.dry_run)
 
     from .service_launch import install_service
 
@@ -978,29 +1017,39 @@ def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
     if str(service_result.path):
         print(f"  config: {service_result.path}")
 
+    herdr_result = 0
+    if not args.no_agent_monitor and "herdr" in providers:
+        herdr_result = configure_herdr(args)
+
     if sys.platform != "darwin":
         print("macOS integrations: skipped (CLI-only setup on this platform)")
-        print("sidepulse: ready for linked phones and mounted SidePulse devices")
-        return 0
+        if not herdr_result:
+            print("sidepulse: ready for linked phones and mounted SidePulse devices")
+        return herdr_result
 
-    from .sd_eject_guard_launch import SD_EJECT_GUARD_DISPLAY_NAME, SdEjectGuardInstallError, install_sd_eject_guard
-
-    try:
-        guard_result = install_sd_eject_guard(
-            scope=args.sd_eject_guard_scope,
-            dry_run=args.dry_run,
+    if not args.no_sd_eject_guard:
+        from .sd_eject_guard_launch import (
+            SD_EJECT_GUARD_DISPLAY_NAME,
+            SdEjectGuardInstallError,
+            install_sd_eject_guard,
         )
-    except (SdEjectGuardInstallError, OSError, subprocess.CalledProcessError) as exc:
-        print(f"{SD_EJECT_GUARD_DISPLAY_NAME}: {exc}", file=sys.stderr)
-        return 1
-    print_sd_eject_guard_result(guard_result)
+
+        try:
+            guard_result = install_sd_eject_guard(
+                scope=args.sd_eject_guard_scope,
+                dry_run=args.dry_run,
+            )
+        except (SdEjectGuardInstallError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"{SD_EJECT_GUARD_DISPLAY_NAME}: {exc}", file=sys.stderr)
+            return 1
+        print_sd_eject_guard_result(guard_result)
 
     if args.no_status_bar:
-        return 0
+        return herdr_result
 
     if args.dry_run:
         print("status-bar: would install and start")
-        return 0
+        return herdr_result
 
     from .status_bar_launch import install_launch_agent
 
@@ -1010,13 +1059,17 @@ def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
         action += " and started"
     print(f"status-bar: {action}")
     print(f"  plist: {result.plist_path}")
-    return 0
+    return herdr_result
 
 
 def cmd_sidepulse_service(args: argparse.Namespace) -> int:
     from .service_launch import install_service, service_is_running, stop_service
 
     command = args.service_command
+    if command == "scan-t3":
+        from .t3_scanner import run_scanner
+        from .program_transport import status_socket_path
+        return run_scanner(args.socket or status_socket_path())
     if command == "run":
         from .service import run_service
 
@@ -1076,8 +1129,17 @@ def add_status_args(parser: argparse.ArgumentParser) -> None:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    from .program_transport import daemon_command
+    from .t3code import monitoring_status, monitoring_status_label
+
     configs = detect_provider_configs()
-    payload = {"providers": [config.to_dict() for config in configs]}
+    try:
+        t3_status = daemon_command({"type": "get_state"}).get("runtime", {}).get("t3code")
+    except (OSError, ValueError):
+        t3_status = None
+    if t3_status is None:
+        t3_status = monitoring_status(enabled=load_settings().t3code_enabled)
+    payload = {"providers": [config.to_dict() for config in configs], "t3code": t3_status}
     if args.json:
         print(json.dumps(payload, indent=2))
         return 0
@@ -1088,6 +1150,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  hooks enabled: {config.hooks_enabled}")
         print(f"  events: {', '.join(config.hook_events) if config.hook_events else '-'}")
         print(f"  logs: {', '.join(str(path) for path in config.log_paths) if config.log_paths else '-'}")
+    print(f"T3 Code: {monitoring_status_label(t3_status)}")
+    print(f"  logs: {t3_status['log_directory']}")
+    if t3_status.get("files_read") is not None:
+        links = "available" if t3_status["thread_links_available"] else "waiting for environment ID"
+        print(f"  thread links: {links}")
     return 0
 
 
@@ -1133,7 +1200,7 @@ def _show_daemon_status(args: argparse.Namespace, *, live: bool) -> int:
 def cmd_sidepulse_update(args: argparse.Namespace) -> int:
     from .update import update_installation
 
-    return update_installation(dry_run=args.dry_run)
+    return update_installation(dry_run=args.dry_run, headless=args.headless)
 
 
 def cmd_sidepulse_settings(_args: argparse.Namespace) -> int:
@@ -1185,19 +1252,43 @@ def cmd_status_bar(args: argparse.Namespace) -> int:
     return 0
 
 
-def selected_hook_providers(provider: str) -> tuple[str, ...]:
-    return HOOK_PROVIDERS if provider == "all" else (provider,)
+def configure_herdr(args: argparse.Namespace) -> int:
+    from . import herdr
+    if args.provider == "all" and not args.agent and not herdr.executable_path():
+        return 0
+    try:
+        print(herdr.configure_plugin(uninstall=args.uninstall, dry_run=args.dry_run))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"SidePulse Herdr plugin: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def selected_hook_providers(args: argparse.Namespace) -> tuple[str, ...]:
+    if args.agent:
+        return tuple(dict.fromkeys(args.agent))
+    return AGENT_INTEGRATIONS if args.provider == "all" else (args.provider,)
 
 
 def install_hook_results(args: argparse.Namespace):
-    providers = selected_hook_providers(args.provider)
+    providers = selected_hook_providers(args)
     results = []
     for provider in providers:
+        if provider == "herdr":
+            continue
+        if provider == "t3code":
+            results.append(configure_t3code_monitoring(True, dry_run=args.dry_run))
+            continue
+        if provider == "opencode":
+            results.append(install_opencode_plugin(dry_run=args.dry_run))
+            continue
         log_path = install_log_path(provider, args)
         if provider == "codex":
             results.append(install_codex_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "claude":
             results.append(install_claude_hooks(log_path=log_path, dry_run=args.dry_run))
+        elif provider == "antigravity":
+            results.append(configure_antigravity_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "cursor":
             results.append(install_cursor_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "grok":
@@ -1212,9 +1303,11 @@ def print_install_results(results, *, dry_run: bool) -> None:
         action = "would update" if dry_run and result.changed else "updated"
         if not result.changed:
             action = "already configured"
-        print(f"{result.provider}: {action}")
+        note = getattr(result, "note", None)
+        print(f"{result.provider}: {note or action}")
         print(f"  config: {result.config_path}")
-        print(f"  log: {result.log_path}")
+        if result.log_path:
+            print(f"  log: {result.log_path}")
         if result.backup_path:
             print(f"  backup: {result.backup_path}")
         if result.provider == "codex" and result.changed and not dry_run:
@@ -1222,14 +1315,24 @@ def print_install_results(results, *, dry_run: bool) -> None:
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
-    providers = selected_hook_providers(args.provider)
+    providers = selected_hook_providers(args)
     results = []
     for provider in providers:
+        if provider == "herdr":
+            continue
+        if provider == "t3code":
+            results.append(configure_t3code_monitoring(False, dry_run=args.dry_run))
+            continue
+        if provider == "opencode":
+            results.append(uninstall_opencode_plugin(dry_run=args.dry_run))
+            continue
         log_path = uninstall_log_path(provider, args)
         if provider == "codex":
             results.append(uninstall_codex_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "claude":
             results.append(uninstall_claude_hooks(log_path=log_path, dry_run=args.dry_run))
+        elif provider == "antigravity":
+            results.append(configure_antigravity_hooks(log_path=log_path, dry_run=args.dry_run, uninstall=True))
         elif provider == "cursor":
             results.append(uninstall_cursor_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "grok":
@@ -1241,12 +1344,14 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         action = "would remove" if args.dry_run and result.changed else "removed"
         if not result.changed:
             action = "already uninstalled"
-        print(f"{result.provider}: {action}")
+        note = getattr(result, "note", None)
+        print(f"{result.provider}: {note or action}")
         print(f"  config: {result.config_path}")
-        print(f"  log: {result.log_path}")
+        if result.log_path:
+            print(f"  log: {result.log_path}")
         if result.backup_path:
             print(f"  backup: {result.backup_path}")
-    return 0
+    return configure_herdr(args) if "herdr" in providers else 0
 
 
 def cmd_hook_log(args: argparse.Namespace) -> int:
@@ -1423,6 +1528,19 @@ def cmd_wrap(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"Could not wrap command: {exc}", file=sys.stderr)
         return 1
+
+
+def cmd_herdr(args: argparse.Namespace) -> int:
+    if os.name != 'posix':
+        print("The SidePulse Herdr plugin requires macOS or Linux.", file=sys.stderr)
+        return 2
+    from . import herdr
+    try:
+        herdr.sync()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"SidePulse Herdr plugin: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:

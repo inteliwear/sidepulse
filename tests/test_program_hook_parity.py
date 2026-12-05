@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from sidepulse.collector import LiveAgentMonitor
+from sidepulse.collector import AgentMonitor, LiveAgentMonitor, SourceSpec
 from sidepulse.models import AgentMode
 from sidepulse.program_adapter import hook_report
 from sidepulse.program_presentation import ProgramMonitor
@@ -72,7 +72,43 @@ def test_hook_sequences_match_existing_interpreter_and_preserve_metadata(runtime
         a, e = actual.statuses[0], expected.statuses[0]
         for field in ('provider', 'session_id', 'origin', 'display_name'):
             assert getattr(a, field) == getattr(e, field), (provider, event, field)
-        assert a.cwd == '/work/widget'  # Sparse JSON updates retain session-opening context.
+        assert a.cwd == e.cwd == '/work/widget'
+
+
+def test_junie_question_waits_for_input_until_tool_returns(runtime):
+    fields = {
+        'tool_name': 'AskUserQuestion',
+        'tool_input': {'questions': [{'question': 'Which option should I use?'}]},
+    }
+    actual, legacy = emit(runtime, 'PreToolUse', 'junie', **fields)
+    for snapshot in (actual, legacy):
+        assert snapshot.aggregate.mode == AgentMode.WAITING_FOR_INPUT
+        assert snapshot.statuses[0].mode == AgentMode.WAITING_FOR_INPUT
+    report = hook_report('junie', {'hook_event_name': 'PreToolUse', **fields})
+    assert report['status']['kind'] == 'question'
+
+    actual, legacy = emit(runtime, 'PostToolUse', 'junie', **fields)
+    for snapshot in (actual, legacy):
+        assert snapshot.aggregate.mode == AgentMode.WORKING
+        assert snapshot.statuses[0].mode == AgentMode.WORKING
+
+
+def test_junie_task_name_replaces_prompt_title_in_daemon(runtime, tmp_path):
+    index = tmp_path / 'index.jsonl'
+    with patch('sidepulse.junie_index.junie_session_index_path', return_value=index):
+        emit(runtime, 'UserPromptSubmit', 'junie', prompt='Initial prompt', cwd='/tmp/hook')
+        index.write_text(json.dumps({
+            'sessionId': 'session-12345678',
+            'taskName': 'Indexed task title',
+            'projectDir': '/work/project',
+        }) + '\n')
+        actual, legacy = emit(runtime, 'Stop', 'junie', cwd='/tmp/hook')
+
+    for snapshot in (actual, legacy):
+        status = snapshot.statuses[0]
+        assert status.cwd == '/work/project'
+        assert 'Indexed task title' in status.display_name
+        assert 'Initial prompt' not in status.display_name
 
 
 def test_metadata_survives_sparse_events_without_running_legacy_monitor(runtime):
@@ -101,10 +137,81 @@ def test_notifications_survive_migration_without_reviving_completed_work(runtime
     assert store.pending_events('phone') == events
 
 
+def test_claude_idle_auto_compaction_does_not_restart_work(runtime):
+    store, _, _ = runtime
+    emit(runtime, 'Stop')
+    emit(runtime, 'Notification', notification_type='idle_prompt', message='Claude is waiting for your input')
+    for event, fields in [
+        ('PreCompact', {'trigger': 'auto'}),
+        ('SubagentStop', {'agent_id': 'summary-agent'}),
+        ('SessionStart', {'source': 'compact'}),
+        ('PostCompact', {'trigger': 'auto'}),
+    ]:
+        actual, legacy = emit(runtime, event, **fields)
+        for snapshot in (actual, legacy):
+            assert snapshot.aggregate.mode in {AgentMode.COMPLETED, AgentMode.IDLE_READY}
+    assert store.statuses()[0].event_name == 'SessionStart'
+    actual, legacy = emit(runtime, 'UserPromptSubmit', prompt='Continue')
+    assert actual.aggregate.mode == legacy.aggregate.mode == AgentMode.WORKING
+
+
+def test_claude_compaction_hooks_preserve_active_status(runtime):
+    store, _, _ = runtime
+    emit(runtime, 'PreToolUse', tool_name='Bash')
+    events = store.pending_events('phone')
+    for event in ('PreCompact', 'PostCompact'):
+        actual, legacy = emit(runtime, event, trigger='manual')
+        assert actual.aggregate.mode == legacy.aggregate.mode == AgentMode.TOOL_RUNNING
+    assert store.pending_events('phone') == events
+
+
 def test_internal_codex_session_stays_suppressed_across_sparse_hooks(runtime):
     for event, fields in [('UserPromptSubmit', {'prompt': 'Generate 0 to 3 hyperpersonalized suggestions'}), ('PreToolUse', {'tool_name': 'shell'}), ('Stop', {})]:
         actual, expected = emit(runtime, event, provider='codex', **fields)
         assert actual.statuses == expected.statuses == ()
+
+
+def test_codex_composer_prediction_is_cleared_and_stays_hidden(runtime, tmp_path):
+    prompt = (
+        "This is an app-generated request for a suggested next user message. "
+        "The user did not write this message.\n\nGenerate a follow-up suggestion."
+    )
+    prediction_id = 'prediction-session'
+    real_id = 'ordinary-fork'
+    now = datetime.now(timezone.utc).isoformat()
+    events = [
+        {'hook_event_name': 'SessionStart', 'source': 'fork',
+         'session_id': real_id, 'transcript_path': '/tmp/ordinary-fork.jsonl'},
+        {'hook_event_name': 'UserPromptSubmit', 'prompt': prompt,
+         'session_id': real_id, 'transcript_path': '/tmp/ordinary-fork.jsonl'},
+        {'hook_event_name': 'SessionStart', 'source': 'fork',
+         'session_id': prediction_id, 'transcript_path': None},
+        {'hook_event_name': 'UserPromptSubmit', 'prompt': prompt,
+         'session_id': prediction_id, 'transcript_path': None},
+        {'hook_event_name': 'Interrupt', 'session_id': prediction_id, 'transcript_path': None},
+    ]
+    latest = tmp_path / 'latest.json'
+    cached = LiveAgentMonitor(latest_state_path=latest)
+    cached.ingest_record(parse_log_line('codex', json.dumps({**events[2], 'logged_at': now})))
+    assert prediction_id in latest.read_text()
+
+    for index, event in enumerate(events):
+        fields = dict(event)
+        name = fields.pop('hook_event_name')
+        live, legacy = emit(runtime, name, 'codex', **fields)
+        if index >= 3:
+            for snapshot in (live, legacy):
+                assert {row.session_id for row in snapshot.statuses + snapshot.stale_statuses} == {real_id}
+
+    log = tmp_path / 'codex.jsonl'
+    log.write_text(''.join(json.dumps({'logged_at': now, 'event': event}) + '\n' for event in events))
+    sources = (SourceSpec('codex', log),)
+    replayed = AgentMonitor(sources=sources).snapshot()
+    recovered = LiveAgentMonitor(recovery_sources=sources, latest_state_path=latest)
+    recovered.ingest_record(parse_log_line('codex', json.dumps(events[-1])))
+    for snapshot in (replayed, recovered.snapshot()):
+        assert {row.session_id for row in snapshot.statuses + snapshot.stale_statuses} == {real_id}
+    assert prediction_id not in latest.read_text()
 
 
 @pytest.mark.parametrize('failure', [None, 'adapter', 'persistence'])
@@ -201,7 +308,7 @@ def test_relay_forwards_explicit_state_independent_of_hook_visibility(runtime):
     assert monitor.snapshot().aggregate.mode == AgentMode.WORKING
     config = SimpleNamespace(server='https://example.com', receiver_channel=None, outbound_channel=None)
     phone = SimpleNamespace(status_protocol=2, link_id='phone', platform='android', server=config.server, token='test')
-    with patch('sidepulse.relay.load_relay_config', return_value=config), patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings(idle_timeout_seconds=10)), patch('sidepulse.links.load_phone_links', return_value=[phone]), patch('sidepulse.program_transport.publish_update') as send:
+    with patch('sidepulse.relay.load_relay_config', return_value=config), patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings(session_timeout_seconds=10)), patch('sidepulse.links.load_phone_links', return_value=[phone]), patch('sidepulse.program_transport.publish_update') as send:
         relay = ProgramRelay(store)
         relay.sync()
         assert send.call_count == 0 # Enabling forwarding never replays the earlier hook.

@@ -11,7 +11,7 @@ from typing import Any
 from .hook_commands import observer_script, windows_log_path
 
 from .models import HookEvent, parse_datetime
-from .origin import origin_label_from_payload
+from .origin import origin_label_from_payload, valid_t3_link
 
 try:
     import tomllib
@@ -92,9 +92,14 @@ JUNIE_MONITOR_EVENTS = tuple(
     event for event in JUNIE_EVENTS if event != "PermissionRequest"
 )
 
-HOOK_PROVIDERS = ("codex", "claude", "grok", "cursor", "junie")
+ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop")
+
+LOG_HOOK_PROVIDERS = ("codex", "claude", "grok", "cursor", "junie", "antigravity")
+HOOK_PROVIDERS = (*LOG_HOOK_PROVIDERS, "opencode", "herdr")
+AGENT_INTEGRATIONS = (*HOOK_PROVIDERS, "t3code")
+OPENCODE_PLUGIN_MARKER = "// Managed by SidePulse: `sidepulse setup` replaces this file and"
 KNOWN_EVENTS = tuple(
-    dict.fromkeys(CODEX_EVENTS + CLAUDE_EVENTS + GROK_EVENTS + JUNIE_EVENTS)
+    dict.fromkeys(CODEX_EVENTS + CLAUDE_EVENTS + GROK_EVENTS + JUNIE_EVENTS + ANTIGRAVITY_EVENTS)
 )
 
 
@@ -149,12 +154,17 @@ def default_log_path(provider: str, home: Path | None = None) -> Path:
 
 
 def detect_provider_configs(home: Path | None = None) -> list[ProviderConfig]:
+    from .herdr import detect_config as detect_herdr_config
+
     return [
         detect_codex_config(home),
         detect_claude_config(home),
         detect_grok_config(home),
         detect_cursor_config(home),
         detect_junie_config(home),
+        detect_antigravity_config(home),
+        detect_opencode_config(home),
+        detect_herdr_config(home),
     ]
 
 
@@ -343,6 +353,61 @@ def detect_cursor_config(home: Path | None = None) -> ProviderConfig:
     )
 
 
+def antigravity_config_path(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".gemini" / "config" / "hooks.json"
+
+
+def is_antigravity_handler(handler: Any) -> bool:
+    if not isinstance(handler, dict) or not isinstance(handler.get("command"), str):
+        return False
+    command = handler["command"]
+    decoded = observer_script(command)
+    if decoded != command:
+        return "'--provider' 'antigravity'" in decoded
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    return (
+        len(args) == 10
+        and (Path(args[1]).name == "hook_entry.py" or args[1] == "hook-log")
+        and args[2:5] == ["--provider", "antigravity", "--event"]
+        and args[6] == "--log"
+        and args[8:] == [";", "true"]
+    )
+
+
+def detect_antigravity_config(home: Path | None = None) -> ProviderConfig:
+    path = antigravity_config_path(home)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    group = data.get("sidepulse") if isinstance(data, dict) else None
+    if not isinstance(group, dict):
+        return ProviderConfig("antigravity", path, path.exists(), False, (), ())
+    events = []
+    paths = []
+    for event in ANTIGRAVITY_EVENTS:
+        entries = group.get(event, [])
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            handlers = entry.get("hooks", []) if event in {"PreToolUse", "PostToolUse"} else [entry]
+            if not isinstance(handlers, list):
+                continue
+            for handler in handlers:
+                if is_antigravity_handler(handler):
+                    events.append(event)
+                    paths.extend(extract_log_paths_from_command(handler["command"]))
+    return ProviderConfig(
+        "antigravity", path, True, bool(events) and group.get("enabled") is not False,
+        tuple(sorted(set(events))), _dedupe_paths(paths),
+    )
+
+
 def default_junie_hook_config_path(home: Path | None = None) -> Path:
     base = home or Path.home()
     return base / ".junie" / "config.json"
@@ -381,6 +446,40 @@ def detect_junie_config(home: Path | None = None) -> ProviderConfig:
         bool(hook_events),
         tuple(sorted(set(hook_events))),
         _dedupe_paths(paths),
+    )
+
+
+def default_opencode_plugin_path(home: Path | None = None) -> Path:
+    if home is None and os.environ.get("XDG_CONFIG_HOME"):
+        base = Path(os.environ["XDG_CONFIG_HOME"]).expanduser()
+    else:
+        base = (home or Path.home()) / ".config"
+    return base / "opencode" / "plugins" / "sidepulse.ts"
+
+
+def opencode_plugin_is_managed(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open(encoding="utf-8") as plugin:
+            return plugin.readline().startswith("// SidePulse status for OpenCode.") and (
+                plugin.readline().rstrip("\r\n") == OPENCODE_PLUGIN_MARKER
+            )
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def detect_opencode_config(home: Path | None = None) -> ProviderConfig:
+    plugin_path = default_opencode_plugin_path(home)
+    legacy_path = plugin_path.with_suffix(".js")
+    existing_path = plugin_path if plugin_path.exists() or plugin_path.is_symlink() else legacy_path
+    return ProviderConfig(
+        "opencode",
+        existing_path if existing_path.exists() or existing_path.is_symlink() else plugin_path,
+        existing_path.exists() or existing_path.is_symlink(),
+        opencode_plugin_is_managed(plugin_path),
+        (),
+        (),
     )
 
 
@@ -423,6 +522,8 @@ def detect_log_path(provider: str, home: Path | None = None) -> Path:
         config = detect_grok_config(home)
     elif provider == "cursor":
         config = detect_cursor_config(home)
+    elif provider == "antigravity":
+        config = detect_antigravity_config(home)
     elif provider == "junie":
         config = detect_junie_config(home)
     else:
@@ -472,7 +573,11 @@ def parse_log_line(provider: str, line: str) -> HookEvent | None:
         session_id=_first_string(normalized_raw, "session_id", "sessionId"),
         turn_id=_first_string(normalized_raw, "turn_id", "turnId"),
         agent_id=_first_string(normalized_raw, "agent_id", "agentId"),
-        cwd=_first_string(normalized_raw, "cwd", "workspaceRoot"),
+        cwd=(
+            _first_string(normalized_raw, "project_path", "projectPath", "cwd")
+            if provider == "junie"
+            else _first_string(normalized_raw, "cwd", "workspaceRoot")
+        ),
         tool_name=_first_string(normalized_raw, "tool_name", "toolName"),
         message=_first_string(
             normalized_raw,
@@ -482,6 +587,7 @@ def parse_log_line(provider: str, line: str) -> HookEvent | None:
             "error_details",
         ),
         origin=origin_label_from_payload(provider, normalized_raw),
+        t3_link=valid_t3_link(normalized_raw.get("t3_link")),
     )
 
 
@@ -541,6 +647,7 @@ def normalize_event_payload(raw: dict[str, Any], event_name: str, logged_at: Any
         normalized.setdefault("logged_at", logged_at)
 
     _copy_alias(normalized, "sessionId", "session_id")
+    _copy_alias(normalized, "projectPath", "project_path")
     _copy_alias(normalized, "turnId", "turn_id")
     _copy_alias(normalized, "agentId", "agent_id")
     _copy_alias(normalized, "workspaceRoot", "cwd")

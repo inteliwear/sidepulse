@@ -80,22 +80,39 @@ from the outer terminal. Candidates are bounded to 4096 bytes and decoded with
 the same validation as `report --osc`. Other OSCs and DCS/APC/PM/SOS strings are
 opaque; tmux passthrough is not decoded.
 
-Each invocation generates a unique `wrap-...` scope, with the latest report
-replacing that scope's state. As with other SidePulse input, `id` is metadata,
+Outside Herdr, each invocation generates a unique `wrap-...` scope and the
+latest report replaces that scope's state. As with other SidePulse input, `id` is metadata,
 and any clear removes that invocation's current state; child record trees are
 not maintained. Exit clears `working`, `blocked`, or `idle`; explicit `done` and
 `error` remain under the normal daemon retention rules. No completion state is
 inferred from silence or a successful process exit. Programs that emit no valid
-reports create no wrapper session. Installed provider hooks remain independent
-and can create a separate session for the same agent.
+reports create no wrapper session. Outside Herdr, installed provider hooks and
+terminal capture can report separate sessions for the same agent.
 
 One background worker submits JSON to the existing local daemon, retaining
 only the latest pending update. A slow or unavailable daemon never blocks
 terminal output; failures warn once, and shutdown waits at most one second for
 the worker. Delivery remains best-effort. Run the daemon with
 `sidepulse service start` before wrapping a command to receive status updates.
-For Herdr or another multiplexer, wrap each agent inside its pane: the outer
-interface may consume OSCs and cannot supply individual pane identities.
+For other multiplexers, run the wrapper inside each pane to capture its OSC reports.
+
+### Herdr plugin
+
+The [bundled plugin](../../README.md#herdr) translates Herdr agent status into
+OSC 7501-compatible JSON and submits it through the same local daemon socket.
+It maps Working, Blocked, Idle, and Done directly. It uses the Herdr server and
+stable terminal ID as the scope, so moving a pane keeps its session and named
+Herdr servers have independent scopes. Hook reports and OSC captured by
+`sidepulse wrap` inside the pane resolve the same identity. Direct hooks retain
+their richer provider status when available, followed by captured OSC and then
+Herdr's observations. The plugin clears sessions when it observes a pane close
+or a detected agent leave its pane. Explicit CLI reports keep their supplied
+`--scope`.
+
+Herdr plugin hooks run on server startup and agent or pane lifecycle events.
+`sidepulse setup herdr` requests an initial sync if the current Herdr server is
+already running. The `sidepulse.status.sync` Herdr action can also refresh that
+server's sessions on demand after a SidePulse restart.
 
 ## Responsibilities and flow
 
@@ -182,7 +199,7 @@ Hook adapters and bridge senders truncate `msg` to at most **1,024 UTF-8 bytes**
 
 Each phone update is bounded to 1,800 encoded bytes, accounting for FCM JSON-string escaping and reserving room beneath the bridge's 2048-byte limit for sender metadata. Desktop relay messages are also bounded to 2048 bytes. They retain only provider/native-session identity in `context`, and copy a session title into the OSC title field. Full paths and presentation labels stay in the source daemon. `msg` is clipped further if necessary; metadata that still cannot fit is skipped for that destination. The sender clips only `msg`, at valid Unicode boundaries, until that individual update fits. IDs, ordering, state, and clears are preserved. Optional desktop presentation context is omitted from phone messages. Each receiver retains at most **64 nonempty sessions across all sources**, identified by paired sender, publisher, and scope. A valid new update always takes preference: updating an existing session makes it most recent; adding a session at capacity evicts the least recently updated session. Recency follows accepted arrival order within the daemon lifetime (phone apps retain their own accounting), and is unaffected by sender clock differences or rejected duplicate/stale messages. Sequence guards for the 128 most recently updated sessions survive clear, dismissal, and eviction. Older guards are dropped to bound memory; replay protection does not extend beyond that window. Eviction is local accounting only and does not emit a clear or prevent forwarding the original update.
 
-For plain OSC statuses and phone presentation, aggregate priority is Error, Blocked, Working, Done, Idle; newest update wins ties, then stable identity. Desktop hook context can retain Tool Running and Long Task Progress as Working details, prioritized ahead of plain Working in that order. `blocked` maps to Waiting for Input, not Error. Missing messages do not imply inactivity. Done is visible for 20 minutes; explicit Working/Blocked/Error do not expire based on silence. Hook and third-party updates share these explicit state rules. The UI does not reconstruct state from provider logs or transcripts and does not infer Done after a quiet period. Desktop active counts count each distinct source/session, even when provider or session names match. Apps may use different animations and device capabilities for the same aggregate state.
+For plain OSC statuses and phone presentation, aggregate priority is Error, Blocked, Working, Done, Idle; newest update wins ties, then stable identity. Desktop hook context can retain Tool Running and Long Task Progress as Working details, prioritized ahead of plain Working in that order. `blocked` maps to Waiting for Input, not Error. Missing messages do not imply inactivity. Done contributes to aggregate status for up to 20 minutes. The desktop session timeout (60 minutes by default) controls how long finished sessions stay in the menu and when quiet built-in integrations stop counting as active locally. Third-party and relayed active updates retain their last explicit state until another update, clear, or eviction. The UI does not reconstruct state from provider logs or transcripts and does not infer Done after a quiet period. Desktop active counts count each distinct source/session, even when provider or session names match. Apps may use different animations and device capabilities for the same aggregate state.
 
 Mobile **Session display** settings expose Working, Done, and Ask. Ask groups Blocked and Error. **Only Ask is enabled by default**; saved explicit preferences are preserved. Switches affect LED signaling and the iOS Live Activity, never session accounting or list visibility.
 
@@ -206,10 +223,14 @@ A later successful manual, Shortcut or settings-preview write stays in control.
 
 ## Hook producers
 
+Desktop **Advanced → Hide sessions when the agent exits** defaults to off. Exit reports stay in the recent sessions menu until their normal timeout. A producer that explicitly clears an exited session still sends Clear to other devices, with a completed row retained locally for the menu.
+
+T3 Code log monitoring is an agent integration that can be enabled or disabled in SidePulse setup or Settings. A separate scanner process reads provider logs and submits normalized reports to the local daemon socket. The daemon accounts and forwards those reports alongside native hook reports. Disabling scanning clears sessions reported exclusively by the scanner. Native hooks continue to report independently.
+
 Each interpreted hook reports one complete session state. A permission request reports Blocked; the next accepted hook replaces it with Working, Error, Done, or another explicit state. The daemon does not track individual pending approvals. A SessionEnd hook reports its interpreted completion state. Late notifications cannot revive a completed session, and internal Codex sessions remain suppressed across sparse hooks.
 
 Hook adapters submit individual normalized JSON updates. Raw provider events are never sent through UI sockets or the bridge; conversion/submission failures do not trigger a legacy delivery path. Provider JSONL and audit logs remain local diagnostics (and producer context for sparse Junie hooks), not UI or daemon state sources. Both computers must run the OSC-style JSON integration. Hook adapters replace control characters in presentation text with spaces, replace invalid UTF-8 characters, and clip text at UTF-8 boundaries before submission. This applies to status messages/titles and context titles, display names, origins, tool labels, and source names. Session/agent IDs, status/permission IDs, state, and session-opening paths stay exact; invalid identifiers or paths still fail validation. Receiver and direct CLI JSON validation stay strict. Optional `context` outside the OSC status fields preserves provider identity, session/agent IDs, project paths, names, origins, tool detail, and source host for desktop presentation. A producer marks native session titles with `title_source: "session"`; other prompt-derived titles retain the first title. It is validated as bounded text and forwarded with desktop updates. Phone updates copy the session title into the OSC title field and omit the remaining desktop context. Phone status parsers need no provider-specific interpretation.
 
-The desktop displays one row per source/session. Session-opening metadata is retained in daemon memory as normalized context. The UI and default status/watch commands query the running daemon over its socket. `sidepulse status` and `sidepulse live` read the same daemon view; neither accepts log-file inputs or reconstructs sessions offline. Hook notifications use a local `unless_state: "done"` guard; request receipts still make those no-op submissions retryable. A local `unless_kind` guard (`permission`, `question`, or `auth`) preserves an existing Blocked status of that kind. Codex producers use `unless_kind: "question"` for ordinary background events after a question is queued. Queuing an asynchronous question is Blocked/Question; an immediate `accepted: true` acknowledgement is not an answer. A user prompt, question-tool answer/rejection/failure, interrupt, or explicit turn/session ending replaces that wait. These guards are checked atomically at local submission, do not advance sequences or forward ignored updates, and are omitted from outgoing status messages. They are local producer accounting and do not create a second transport or display path.
+The desktop displays one row per source/session. Session-opening metadata is retained in daemon memory as normalized context. The UI and default status/watch commands query the running daemon over its socket. `sidepulse status` and `sidepulse live` read the same daemon view; neither accepts log-file inputs or reconstructs sessions offline. Hook notifications use a local `unless_state: "done"` guard; request receipts still make those no-op submissions retryable. A local `unless_kind` guard (`permission`, `question`, or `auth`) preserves an existing Blocked status of that kind. Codex producers use `unless_kind: "question"` for ordinary background events after a question is queued. Queuing an asynchronous question is Blocked/Question; an immediate `accepted: true` acknowledgement is not an answer. A user prompt, question-tool answer/rejection/failure, interrupt, or explicit turn/session ending replaces that wait. T3 Code background work and tool failures preserve an existing wait until the logs show a matching response, a new turn, or an explicit end. These guards are checked atomically at local submission, do not advance sequences or forward ignored updates, and are omitted from outgoing status messages. They are local producer accounting and do not create a second transport or display path.
 
 See the [design plan](../design/osc7501-integration-plan.md) and [testing strategy and evidence](../testing/osc7501-testing.md).

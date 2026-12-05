@@ -37,10 +37,39 @@ downloads Python 3.13 using uv into `~/.local/share/sidepulse`, without requirin
 Homebrew or administrator access. On Linux, install Python 3.10 or newer first. The
 [setup script](scripts/setup.sh) creates an isolated environment under
 `~/.local/share/sidepulse/venv`, installs SidePulse from GitHub, links the CLI
-at `~/.local/bin/sidepulse`, and runs `sidepulse setup`. On macOS, setup also
-installs the menu-bar app and hardware helpers. On Linux, it automatically
-uses CLI-only mode for mounted SidePulse devices and iPhone/Android linking and push. Run
-`sidepulse update` to upgrade to the newest version from GitHub.
+at `~/.local/bin/sidepulse`, and runs `sidepulse setup`.
+
+All available components are checked by default, and **Install** is focused.
+Use the up and down arrow keys to move, Space to toggle a checkbox, and Enter
+on **Install** to start setup. Press `q` to cancel.
+The Agent hooks group lists Codex, Claude Code, Grok, Cursor, Junie, and Antigravity on
+macOS and Linux. The macOS integrations group lists SD card ejection prevention
+(important for deep sleep) and the status-bar indicator. Leaving an item
+unchecked skips its setup for this run. The core CLI and background service are
+included in every install.
+
+The one-command installer sets up SD card ejection prevention as a system-wide
+LaunchDaemon so it can run before login. Selecting it requests administrator
+approval during interactive setup. Setup removes the old per-user guard after
+the system guard starts.
+
+Setup shows progress as it checks requirements, prepares Python, builds and
+installs packages, and configures services and selected components.
+It keeps detailed output in
+`${XDG_STATE_HOME:-$HOME/.local/state}/sidepulse/setup/`. On failure, it shows
+the last 30 lines and the full log path.
+
+Agents and automation can install all available components without prompting.
+This command also reports a failed download to the caller.
+
+```sh
+bash -o pipefail -c 'curl -fsSL https://sidepulse.io/setup.sh | env SIDEPULSE_SETUP_NONINTERACTIVE=1 sh'
+```
+
+From a checkout, run `sh scripts/setup.sh --headless`. For an existing install,
+run `sidepulse update --headless`. Headless macOS setup needs non-interactive
+`sudo` to install the system eject guard. To skip the guard from a checkout,
+use `sh scripts/setup.sh --headless --no-sd-eject-guard`.
 
 `sp` is a short alias for `sidepulse`; for example, `sp status` runs
 `sidepulse status`.
@@ -50,7 +79,7 @@ named **SidePulse Background Service** in macOS background activity settings,
 and a user systemd service on Linux. Setup restarts the service, so an
 upgrade takes effect right away instead of leaving the previous build running.
 If a Linux session has no systemd user manager, setup still installs the unit
-and prints that it could not start; `sidepulse service run` remains available as
+and records in the setup log that it could not start. `sidepulse service run` is
 a foreground fallback.
 
 For fresh Linux installation, official-main upgrade, service recovery, and
@@ -60,10 +89,10 @@ The [native Windows test harness guide](docs/testing/windows-vm.md) tracks the
 Windows installation probes and the coverage still in progress.
 
 On macOS, the daemon also owns sleep prevention, low-battery safeguards, lid
-animations, battery-change previews, and status-history recording. These keep
-running when the tray is closed. The tray displays daemon observations and sends
-explicit user controls; quitting the tray does not release the daemon's sleep
-controls. Stopping the daemon releases them.
+animations, battery-change previews, and status-history recording. When you
+choose **Quit** in the status bar, **Quit Status Bar Only** keeps those features
+running. **Stop Service and Quit** also stops the daemon and releases its sleep
+controls.
 
 History samples every 15 seconds and includes CPU and case temperatures in °C
 on Macs with readable SMC sensors. CPU uses a die/package sensor; case uses the
@@ -108,9 +137,17 @@ sidepulse firmware upgrade --dry-run
 
 The CLI downloads firmware from this repository on GitHub and verifies the ZIP
 and its contents before writing to the device. `--dry-run` downloads and checks
-the package without writing it. With multiple devices connected, select one
-using `--device /Volumes/SidePulse` or `--device /Volumes/PulseDot` (use the actual
-mount path on your computer).
+the package without writing it or changing USB storage settings. With multiple
+devices connected, use `--device` to select a drive or Dot USB selector, or
+upgrade every detected device with one command.
+
+```sh
+sidepulse firmware upgrade --all --dry-run
+sidepulse firmware upgrade --all
+```
+
+Each device gets the release for its model. If an upgrade fails, the command
+reports the device, continues with the others, and exits with a failure status.
 
 Choose a specific version or install a downloaded ZIP:
 
@@ -121,8 +158,18 @@ sidepulse firmware upgrade --file firmware/v1.1.0/sidepulse-pro-1.1.0-ota.zip
 
 Use the ZIP for your model from the [firmware downloads](firmware/README.md).
 Local ZIPs work offline. The CLI rejects packages for the wrong model and older
-versions, and skips a version that is already installed. Copy-based upgrades
-require a writable device drive.
+versions, and skips a version that is already installed.
+
+On macOS, a Pro with firmware 1.1 or newer can receive an update through its
+`setup.html` control channel when the drive is mounted read-only. To require
+that channel even on a writable mount, run
+`sidepulse firmware upgrade --all --read-only`. An outdated Dot reports a
+failure in this mode because its firmware installer requires a writable drive.
+
+For a storage-off Dot with a unique production serial, the CLI enables its drive, matches it after reconnection, and restores
+its saved storage preference before copying. The preference takes effect at
+the next device restart. The host must allow the Dot drive to mount and accept
+writes.
 
 After the transfer, leave the device connected for at least 10 seconds, then
 reconnect it and run `sidepulse firmware version` to confirm the installed
@@ -151,9 +198,9 @@ sidepulse storage off --device SPD-000006
 sidepulse storage status --json
 ```
 
-`sidepulse firmware version` continues to work with storage off. Enable storage
-before installing firmware through the disk drive. SidePulse Pro does not
-support this USB setting.
+`sidepulse firmware version` works with storage off. When an update is needed,
+`sidepulse firmware upgrade` can enable the Dot drive for the transfer.
+The USB storage setting is specific to Dot.
 
 To control live LEDs with storage off, pass the USB selector shown by
 `sidepulse storage status` to `write`:
@@ -181,6 +228,7 @@ reported in the tooltip. Checking does not install updates or change the current
 
 ```sh
 sidepulse update
+sidepulse update --headless
 sidepulse update --dry-run
 ```
 
@@ -190,7 +238,7 @@ run a partial installer. The website script forwards to `scripts/setup.sh` on
 GitHub, keeping both entry points on one implementation.
 
 The installer updates `~/.local/share/sidepulse/venv` from GitHub, refreshes the
-CLI links, and runs `sidepulse setup` to configure hooks and restart services.
+CLI links, and runs `sidepulse setup` for the selected components.
 It replaces the installed code even when the package version has not changed.
 Settings and linked devices are retained. Downloads and builds finish before
 the background service and menu-bar app are paused; if installation fails,
@@ -216,6 +264,9 @@ sidepulse list --json
 
 The list includes mounted Pro/Dot drives and USB Dots with storage disabled.
 Mounted Dots appear once. USB Dots remain visible when their disk is unmounted.
+Dot firmware 1.1.14 also supports live LED writes when its drive never mounts.
+In that case, `sidepulse list` shows a USB selector with the firmware version
+and serial unavailable.
 
 The CLI, tray, background service and pip package share the same device discovery
 and LED writer. The Python API exposes the same targets shown by `sidepulse ls`:
@@ -445,10 +496,35 @@ sp wrap claude
 and its arguments; `--` is optional. The wrapper preserves keyboard interaction,
 terminal resizing, and the command's exit code. It captures emitted OSC 7501
 reports and answers capability queries. The program must emit OSC 7501 to produce
-status updates; the wrapper does not infer status from screen text. In Herdr,
-run the wrapper inside each agent pane so reports retain separate identities.
+status updates; the wrapper does not infer status from screen text.
 
 The hook adapter, CLI decoder, or terminal wrapper translates input into JSON; the daemon holds the state, drives physical LEDs, and handles remote delivery. Individual status updates travel through the existing bridge queues to remote computers and updated iOS/Android apps, which account and render locally. Each session has one current state. The updated bridge keeps the latest queued value per source/session, up to 10 items per key for at most 300 seconds, with a 2048-byte request/recovery limit. Senders cap `msg` at 1,024 UTF-8 bytes and shorten it further if needed to fit. See the [protocol and quickstart](docs/protocol/program-status.md), [design plan](docs/design/osc7501-integration-plan.md), and [test strategy](docs/testing/osc7501-testing.md).
+
+### Herdr
+
+The bundled plugin supports macOS and Linux with Herdr 0.9.3 or newer.
+Install it from Settings → Agents, select Herdr in SidePulse setup, or run
+the setup command from your shell.
+
+```sh
+sidepulse setup herdr
+```
+
+The setup command configures the SidePulse background service, registers the
+plugin, and requests an initial sync if the current Herdr server is running. It
+also syncs on Herdr startup and agent state changes. Launch agents normally
+from their Herdr panes. Herdr, SidePulse agent hooks, and `sidepulse wrap`
+share one SidePulse session per pane. Direct agent hooks take precedence when
+both report the same agent.
+
+SidePulse also reads agent status from enabled saved machines in Herdr's
+sidebar. The SidePulse menu shows these sessions under **Remote Herdr**, with
+their machine name. If a machine becomes
+unreachable, its last known sessions show **Disconnected** until it
+reconnects. Use Herdr to open those sessions.
+
+Use `herdr plugin log list --plugin sidepulse.status` to check plugin errors.
+Use `sidepulse setup herdr --uninstall` to remove it.
 
 ## Battery LEDs
 
@@ -466,8 +542,8 @@ SidePulse Pro and SidePulse Dot.
 
 #### AI Agent Monitoring
 
-SidePulse can monitor AI agents such as Codex, Claude, Grok, Cursor, and Junie through hooks, then
-translate the current agent state into a small, glanceable LED status.
+SidePulse monitors Codex, Claude, Grok, Cursor, Junie, and Antigravity through hooks and
+OpenCode and Herdr through plugins. Agent activity drives the LED status.
 
 Agent status modes:
 
@@ -484,10 +560,10 @@ Agent status modes:
 Each mode can be configured independently in **Settings... → Animations**.
 Every state uses the same animation library: **Idle Pulse**, **Cyan Roll**,
 **Amber Pulse**, **Solid Green**, **KITT Scanner**, **KITT Scanner Red**, and
-the **Ember** and **Purple** animation families, plus any named custom animation.
+the **Ember**, **Neon**, and **Purple** animation families, plus any named custom animation.
 **Add Custom…** adds a reusable `LEDS.LED` program to that shared
 library, and animation profiles save or apply all state selections together.
-The built-in profiles are **Cyan** (the default), **Ember**, and **Purple**.
+The built-in profiles are **Cyan** (the default), **Ember**, **Neon**, and **Purple**.
 Built-ins live in `src/sidepulse/resources/animations/` as `.LED` files; patterns
 that depend on the hardware layout have only `-2.LED` and `-8.LED` variants.
 Custom programs are stored in the `animations/` folder beside `settings.json`.
@@ -548,6 +624,7 @@ The monitor currently supports:
 | Codex | `~/.codex/config.toml` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/codex.jsonl` |
 | Claude | `~/.claude/settings.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/claude.jsonl` |
 | Grok | `~/.grok/hooks/sidepulse.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/grok.jsonl` |
+| Antigravity | `~/.gemini/config/hooks.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/antigravity.jsonl` |
 
 #### Local reply classifier (Apple Silicon)
 
@@ -616,18 +693,20 @@ Set up this Mac explicitly after package install:
 sidepulse setup
 ```
 
-`sidepulse setup` installs or refreshes all supported agent hooks, including
-Junie CLI, installs SidePulse Pro Eject Prevention, writes the status-bar
+`sidepulse setup` installs or refreshes all supported agent integrations, including
+Junie CLI, Google Antigravity, the OpenCode plugin, and the Herdr plugin when Herdr is available. On macOS it installs SidePulse Pro Eject Prevention, writes the status-bar
 LaunchAgent, starts both helpers immediately, and enables them at login. This is
 intentionally an explicit command instead of a `pip install` side effect. To set
 up only one provider, pass its name, for example `sidepulse setup junie`.
-To skip the status-bar app but still install hooks and SidePulse Pro Eject Prevention, use
-`sidepulse setup --no-status-bar`.
+For multiple providers, repeat `--agent`, for example
+`sidepulse setup --agent codex --agent cursor`.
+Use `--no-agent-monitor`, `--no-sd-eject-guard`, or `--no-status-bar` to skip
+individual components.
 
 SidePulse Pro Eject Prevention keeps the built-in SD reader attached after
-macOS hibernate or lock-screen mount refusals. By default setup installs it
-system-wide when already running with system permissions, otherwise as a
-per-user LaunchAgent:
+macOS hibernate or lock-screen mount refusals. When you run `sidepulse setup`
+directly, its `auto` scope chooses a system-wide daemon if the command already
+has administrator privileges and a per-user LaunchAgent otherwise.
 
 The guard checks whether macOS restarted Disk Arbitration. If it did, the
 guard exits and launchd starts it again with a fresh disk session. KeepAlive
@@ -684,6 +763,9 @@ sidepulse setup claude
 sidepulse setup grok
 sidepulse setup cursor
 sidepulse setup junie
+sidepulse setup antigravity
+sidepulse setup opencode
+sidepulse setup herdr
 ```
 
 Each hook invokes a small, standard-library-only Python entry point. It writes
@@ -784,6 +866,9 @@ sidepulse setup claude --uninstall
 sidepulse setup grok --uninstall
 sidepulse setup cursor --uninstall
 sidepulse setup junie --uninstall
+sidepulse setup antigravity --uninstall
+sidepulse setup opencode --uninstall
+sidepulse setup herdr --uninstall
 ```
 
 Install and start the macOS status-bar app:
@@ -830,6 +915,25 @@ row to open that agent using the remembered choice for that provider. Use the
 session's Open Options row to choose and remember another opener, such as the
 provider app, Terminal resume, or Claude Code in VS Code.
 
+Enable T3 Code in Settings → Agents or run `sidepulse setup t3code`. To stop
+monitoring its provider logs, click Disable or run `sidepulse setup t3code --uninstall`.
+A separate process reads recent provider logs and reports status to the
+SidePulse background service, even without native SidePulse hooks. Provider hooks and T3 events
+share a session when SidePulse can match the provider's native session ID or
+the T3 thread link. Agents and Setup show T3 Code's monitoring status.
+Use Settings → Diagnostics or `sidepulse doctor` to see the provider log
+directory, whether SidePulse has read recent events, and whether the T3
+environment ID is available. For a custom T3 data directory, set `T3CODE_HOME`
+in the SidePulse service environment.
+
+T3 Code sessions default to **Open in T3 Code** when SidePulse has the thread
+link. A compatible T3 Code desktop app handles the link. When the thread link
+is unavailable, SidePulse offers the underlying provider's available openers.
+Set the default for T3 Code in Settings → Agents → Session Opening. A choice
+saved from a session's Open Options takes precedence for that provider in
+T3 Code. T3 Code sessions drive the same desktop, LED, and linked-phone status
+updates as hook sessions.
+
 Open a connected device under **Devices** to see its firmware version. The app
 checks published releases for that model in the background and offers
 **Upgrade to VERSION…** when newer firmware is available. The update is
@@ -850,6 +954,15 @@ status. In **Settings → Advanced**, `Show battery for 7s on plug/unplug` can
 briefly show the battery animation for seven seconds after the power source
 changes when agent status is selected.
 
+Open **Settings → Dark Hours** to schedule lights-out for SidePulse Pro and Dot
+devices displaying agent or battery status. Enable the schedule, choose local
+start and end times, and select the days it starts. The default is midnight to
+6:30 a.m. every day. You can allow waiting-for-input and error alerts through.
+After Dark Hours, the LEDs resume their current display at the saved brightness.
+The schedule also applies when the service starts or the computer wakes. The
+menu bar, SidePulse Notch, linked phones, session history, and sleep prevention
+continue operating throughout.
+
 The Devices section also offers **Add SidePulse Notch**, an optional virtual
 eight-LED device. It appears as a notch-shaped status-bar overlay that covers
 the camera island/notch footprint and adds a straight 5 px LED band along the
@@ -862,10 +975,26 @@ firmware/websim `sdled.wasm` engine, then AppKit only draws the returned RGB
 frames.
 
 Open `Settings...` from the dropdown to manage agent integrations. The settings
-window can install or uninstall Codex, Claude, Grok, and Junie hooks. The transcript
-checkboxes apply only to explicit file-based diagnostics. The status-bar app reads
+window can manage Codex, Claude, Grok, Cursor, Junie, and Antigravity hooks and the OpenCode and Herdr plugins.
+The transcript checkboxes apply only to explicit file-based diagnostics. The status-bar app reads
 accounted OSC-style JSON through the daemon socket. Settings are stored at
 `${XDG_CONFIG_HOME:-~/.config}/sidepulse/agent-monitor/settings.json`.
+
+Google Antigravity's app, IDE, and CLI share a global hook configuration.
+Run `sidepulse setup antigravity` to track each conversation as it starts,
+runs tools, requests input, and finishes. On macOS, clicking a desktop session
+opens Antigravity and uses **⌘K**, the chat title, and **Return** to select the conversation.
+SidePulse checks the opened chat ID. If multiple chats share the title, it leaves search open.
+If the launcher needs Accessibility access, SidePulse offers
+a one-time choice. **Review Permission…** opens Accessibility settings and shows **SidePulse Chat Opener**
+in Finder. Enable it in Settings, or drag it into the list if it is missing. After granting access, click the session again.
+**Open App Only** remembers your choice and brings the app forward on each click.
+Use **⌘K** to find the chat. You can grant or revoke access later in System Settings
+→ Privacy & Security → Accessibility under **SidePulse Chat Opener**. Choose
+**Review Chat Access…** in a desktop session’s options to revisit the choice.
+CLI sessions resume in Terminal. The SidePulse hook group appears in the
+CLI's `/hooks` view and the app and IDE's Hooks settings.
+[Antigravity hook reference](https://antigravity.google/docs/hooks)
 
 Junie support uses its user-level `~/.junie/config.json` hooks. Junie currently
 emits hooks from its interactive and batch CLI hosts, including CLI sessions
@@ -873,6 +1002,27 @@ connected to a JetBrains IDE; Junie hosted directly through IDE/ACP does not yet
 emit hooks. SidePulse intentionally does not register a Junie `PermissionRequest`
 hook because a successful observer hook would automatically approve the requested
 action. Junie's normal approval prompts therefore remain unchanged.
+
+Junie sessions use the project path from the hook or the Junie session index when
+available. The index at `~/.junie/sessions/index.jsonl` also supplies task names.
+In **Settings → Agents → Session
+Opening**, **Automatic** opens the recorded project in JetBrains for IDE-origin
+sessions when a matching installed IDE is available. Other Junie sessions resume
+in Terminal. You can also set either opener as the Junie preference. If SidePulse
+cannot find a matching installed IDE in JetBrains' recent projects, it falls back
+to Terminal.
+
+OpenCode has no command hooks, so SidePulse installs a small plugin at
+`${XDG_CONFIG_HOME:-~/.config}/opencode/plugins/sidepulse.ts` instead. OpenCode
+loads it automatically. The plugin follows OpenCode's session events and submits
+each state change with `sidepulse report --json`: Working while a session runs,
+Waiting for Input for a permission prompt or a question, then Done, Error, or
+Idle when it stops. Subagent sessions report through their parent session. The
+plugin reports the session title, working directory, permission action, and
+question title. Setup preserves existing unmanaged plugins at `sidepulse.ts`
+and `sidepulse.js`. Restart OpenCode after installation. The bundled plugin
+requires OpenCode 2. The status-bar menu can resume a tracked OpenCode session
+in Terminal.
 
 Settings can export the hook decision log as CSV or HTML. This log lives at
 `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/event-status.jsonl`
@@ -1036,7 +1186,9 @@ unless it passes. Four files, each guarding a different failure mode:
 | `tests/test_sidepulse.py` | Collector, settings, install, and provider logic. |
 
 The UI tests skip if AppKit is unavailable. Set `SIDEPULSE_REQUIRE_UI_TESTS=1`
-to turn that skip into a failure, which is how CI runs them.
+to turn that skip into a failure, which is how CI runs them. Likewise, the
+OpenCode plugin tests in `tests/test_opencode_provider.py` skip without Node.js
+22.6 or newer; CI sets `SIDEPULSE_REQUIRE_PLUGIN_TESTS=1` on Linux.
 
 The clean-room install tests take ~15s because they build a virtualenv and
 install into it. Set `SIDEPULSE_SKIP_CLEAN_INSTALL=1` to skip them while

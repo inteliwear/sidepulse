@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -18,15 +21,18 @@ from .models import (
     parse_datetime,
     provider_label,
 )
+from .junie_index import junie_session_info, junie_session_project_dir
 from .origin import origin_label_from_payload
 from .providers import detect_log_path, parse_log_line
 from .settings import AgentMonitorSettings, load_settings
+from .text_utils import read_recent_lines, truncate_text
 
 
 CODEX_TRANSCRIPT_PROVIDER = "codex-transcripts"
 CLAUDE_TRANSCRIPT_PROVIDER = "claude-transcripts"
 CODEX_TRANSCRIPT_MAX_FILES = 12
 CODEX_TRANSCRIPT_MAX_LINES = 500
+CODEX_TRANSCRIPT_MAX_HEADER_BYTES = 8 * 1024 * 1024
 CLAUDE_TRANSCRIPT_MAX_FILES = 24
 CLAUDE_TRANSCRIPT_MAX_LINES = 500
 TRANSCRIPT_FILE_LIST_CACHE_SECONDS = 5.0
@@ -123,6 +129,7 @@ class AgentMonitor:
         self._transcript_file_list_cache: dict[tuple[str, int], CachedTranscriptFileList] = {}
         self._latest_status_signature: tuple[Any, ...] | None = None
         self._latest_statuses_by_key: dict[str, AgentStatus] | None = None
+        self._suppressed_codex_sessions: set[str] = set()
 
     @classmethod
     def from_default_sources(
@@ -199,8 +206,15 @@ class AgentMonitor:
             self._iter_records(),
             key=lambda record: record.logged_at,
         )
+        self._suppressed_codex_sessions = {
+            record.session_id
+            for record in records
+            if record.session_id and is_codex_internal_session(record)
+        }
 
         for record in records:
+            if record.provider == "codex" and record.session_id in self._suppressed_codex_sessions:
+                continue
             metadata = metadata_for_record(
                 record,
                 metadata_by_session,
@@ -401,11 +415,20 @@ class LiveAgentMonitor:
         self.metadata_by_session: dict[str, StatusMetadata] = {}
         self.metadata_by_status: dict[str, StatusMetadata] = {}
         self.pending_permissions_by_key: dict[str, set[str]] = {}
+        self._suppressed_codex_sessions: set[str] = set()
         self.load_latest_state()
         self.reconcile_recovery_sources()
 
     def ingest_record(self, record: HookEvent) -> None:
         with self.lock:
+            if record.provider == "codex" and record.session_id:
+                if record.session_id in self._suppressed_codex_sessions:
+                    return
+                if is_codex_internal_session(record):
+                    self._suppressed_codex_sessions.add(record.session_id)
+                    if self._discard_suppressed_statuses():
+                        self.write_latest_state()
+                    return
             metadata = metadata_for_record(
                 record,
                 self.metadata_by_session,
@@ -474,7 +497,8 @@ class LiveAgentMonitor:
             post_tool_working_visible_seconds=self.post_tool_working_visible_seconds,
         )
         recovered_statuses = recovery_monitor._latest_statuses()
-        changed = False
+        self._suppressed_codex_sessions.update(recovery_monitor._suppressed_codex_sessions)
+        changed = self._discard_suppressed_statuses()
         for agent_id, recovered in recovered_statuses.items():
             previous = self.statuses_by_key.get(agent_id)
             if previous is not None and recovered.updated_at < previous.updated_at:
@@ -485,6 +509,17 @@ class LiveAgentMonitor:
 
         if changed:
             self.write_latest_state()
+
+    def _discard_suppressed_statuses(self) -> bool:
+        suppressed_keys = [
+            key
+            for key, status in self.statuses_by_key.items()
+            if status.provider == "codex" and status.session_id in self._suppressed_codex_sessions
+        ]
+        for key in suppressed_keys:
+            self.statuses_by_key.pop(key)
+            self.pending_permissions_by_key.pop(key, None)
+        return bool(suppressed_keys)
 
     def write_latest_state(self) -> None:
         if self.latest_state_path is None:
@@ -517,6 +552,7 @@ def default_sources(settings: AgentMonitorSettings | None = None) -> tuple[Sourc
         sources.append(SourceSpec(CLAUDE_TRANSCRIPT_PROVIDER, Path.home() / ".claude" / "projects"))
     sources.append(SourceSpec("grok", detect_log_path("grok")))
     sources.append(SourceSpec("junie", detect_log_path("junie")))
+    sources.append(SourceSpec("antigravity", detect_log_path("antigravity")))
     return unique_sources(sources)
 
 
@@ -809,8 +845,6 @@ def claude_mtime_can_extend_event(event_name: str | None) -> bool:
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
-        "PreCompact",
-        "PostCompact",
         "SubagentStart",
     }
 
@@ -835,7 +869,7 @@ def claude_transcript_event(
     cwd = _string_or_none(row.get("cwd"))
 
     if row_type == "user":
-        if row.get("isMeta") is True:
+        if row.get("isMeta") is True or row.get("isCompactSummary") is True:
             return None
 
         message = row.get("message")
@@ -1007,22 +1041,36 @@ def metadata_for_record(
 
 
 def update_metadata(metadata: StatusMetadata, record: HookEvent) -> None:
-    if record.cwd:
-        metadata.cwd = record.cwd
+    cwd = project_dir_from_event(record)
+    if cwd:
+        metadata.cwd = cwd
 
-    title = title_from_event(record)
-    if title and (metadata.title is None or is_provider_session_title(record, title)):
-        metadata.title = title
+    title = provider_session_title(record)
+    if title or metadata.title is None:
+        metadata.title = title or prompt_title_from_event(record)
 
     origin = record.origin or origin_label_from_payload(record.provider, record.raw)
     if origin:
         metadata.origin = origin
 
 
-def is_provider_session_title(record: HookEvent, title: str) -> bool:
+def project_dir_from_event(record: HookEvent) -> str | None:
+    if record.provider == "junie":
+        return (
+            _string_or_none(record.raw.get("project_path"))
+            or junie_session_project_dir(record.session_id)
+            or record.cwd
+        )
+    return record.cwd
+
+
+def provider_session_title(record: HookEvent) -> str | None:
     if record.provider == "codex":
-        return title == codex_session_title(record.session_id)
-    return False
+        return codex_session_title(record.session_id)
+    if record.provider == "junie":
+        session = junie_session_info(record.session_id)
+        return session.title if session else None
+    return None
 
 
 def status_from_event(record: HookEvent, metadata: StatusMetadata | None = None) -> AgentStatus | None:
@@ -1030,7 +1078,7 @@ def status_from_event(record: HookEvent, metadata: StatusMetadata | None = None)
     if mode is None:
         return None
 
-    metadata = metadata or StatusMetadata(cwd=record.cwd)
+    metadata = metadata or StatusMetadata(cwd=project_dir_from_event(record))
     if should_ignore_record(record, metadata):
         return None
 
@@ -1053,10 +1101,11 @@ def status_from_event(record: HookEvent, metadata: StatusMetadata | None = None)
         updated_at=record.logged_at,
         event_name=record.event_name,
         session_id=record.session_id,
-        cwd=record.cwd,
+        cwd=metadata.cwd or record.cwd,
         tool_name=record.tool_name,
         message=record.message,
         origin=record.origin or metadata.origin or origin_label_from_payload(record.provider, record.raw),
+        t3_link=record.t3_link,
     )
 
 
@@ -1098,7 +1147,11 @@ def mode_for_event(record: HookEvent) -> AgentMode | None:
             return AgentMode.WAITING_FOR_INPUT
         return AgentMode.WORKING
     if event in {"PreToolUse"}:
-        if codex_question_tool(record):
+        if record.provider == "antigravity" and record.tool_name in {"ask_question", "ask_permission"}:
+            return AgentMode.WAITING_FOR_INPUT
+        if codex_question_tool(record) or (
+            record.provider == "junie" and record.tool_name == "AskUserQuestion"
+        ):
             return AgentMode.WAITING_FOR_INPUT
         return AgentMode.TOOL_RUNNING
     if event in {"PostToolUse"}:
@@ -1115,7 +1168,10 @@ def mode_for_event(record: HookEvent) -> AgentMode | None:
             if isinstance(response, dict) and response.get("accepted") is True:
                 return AgentMode.WAITING_FOR_INPUT
         return AgentMode.WORKING
-    if event in {"UserPromptSubmit", "PreCompact", "PostCompact", "SubagentStart"}:
+    if event in {"PreCompact", "PostCompact"}:
+        # Claude can compact an idle session without starting another turn.
+        return None if record.provider == "claude" else AgentMode.WORKING
+    if event in {"UserPromptSubmit", "PreInvocation", "SubagentStart"}:
         return AgentMode.WORKING
     if event in {"Stop", "SubagentStop"}:
         if record.provider == "codex" and event == "Stop" and not record.agent_id:
@@ -1369,6 +1425,17 @@ def agent_status_from_dict(data: object) -> AgentStatus | None:
                     session_id[:8],
                     display_name,
                 )
+        elif provider == "junie" and session_id:
+            session = junie_session_info(session_id)
+            if session:
+                cwd = session.project_dir or cwd
+            if session and session.title:
+                display_name = display_name_from_parts(
+                    project_name(cwd),
+                    session.title,
+                    session_id[:8],
+                    display_name,
+                )
 
         mode = AgentMode(str(data["mode"]))
         updated_at = parse_datetime(data["updated_at"])
@@ -1385,6 +1452,7 @@ def agent_status_from_dict(data: object) -> AgentStatus | None:
             message=_string_or_none(data.get("message")),
             origin=_string_or_none(data.get("origin")),
             stale=bool(data.get("stale", False)),
+            t3_link=_string_or_none(data.get("t3_link")),
         )
     except Exception:
         return None
@@ -1463,9 +1531,71 @@ def should_ignore_status_transition(
     )
 
 
+def is_codex_composer_prediction(record: HookEvent) -> bool:
+    prompt = record.raw.get("prompt")
+    return (
+        record.provider == "codex"
+        and record.event_name == "UserPromptSubmit"
+        and record.raw.get("transcript_path") is None
+        and isinstance(prompt, str)
+        and prompt.partition("\n")[0] == (
+            "This is an app-generated request for a suggested next user message. "
+            "The user did not write this message."
+        )
+    )
+
+
+@lru_cache(maxsize=128)
+def _codex_memory_session_id(path: Path, signature: tuple[float, int]) -> str | None:
+    # Session metadata is the first rollout row, outside the bounded activity tail.
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            header = stream.readline(CODEX_TRANSCRIPT_MAX_HEADER_BYTES + 1)
+            if len(header) > CODEX_TRANSCRIPT_MAX_HEADER_BYTES:
+                return None
+            row = json.loads(header)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(row, dict) or row.get("type") != "session_meta":
+        return None
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    source = payload.get("source")
+    if isinstance(source, dict) and (
+        source.get("internal") == "memory_consolidation"
+        or source.get("subagent") == "memory_consolidation"
+    ):
+        return _string_or_none(payload.get("id"))
+    return None
+
+
+def is_codex_memory_consolidation(record: HookEvent) -> bool:
+    if record.provider != "codex" or not record.session_id:
+        return False
+    transcript_path = _string_or_none(record.raw.get("transcript_path"))
+    if not transcript_path:
+        return False
+    path = Path(transcript_path)
+    try:
+        signature = file_signature(path)
+    except ValueError:
+        return False
+    return signature is not None and _codex_memory_session_id(path, signature) == record.session_id
+
+
+def is_codex_internal_session(record: HookEvent) -> bool:
+    return is_codex_composer_prediction(record) or is_codex_memory_consolidation(record)
+
+
 def should_ignore_record(record: HookEvent, metadata: StatusMetadata) -> bool:
     if record.provider != "codex":
         return False
+    if is_codex_internal_session(record):
+        return True
 
     raw = record.raw
     text = " ".join(
@@ -1488,30 +1618,6 @@ def should_ignore_record(record: HookEvent, metadata: StatusMetadata) -> bool:
     return any(prompt in text for prompt in internal_prompts)
 
 
-def read_recent_lines(path: Path, max_lines: int) -> list[str]:
-    if max_lines <= 0:
-        return []
-
-    chunk_size = 8192
-    chunks: list[bytes] = []
-    newline_count = 0
-
-    with path.open("rb") as handle:
-        handle.seek(0, 2)
-        position = handle.tell()
-        while position > 0 and newline_count <= max_lines:
-            read_size = min(chunk_size, position)
-            position -= read_size
-            handle.seek(position)
-            chunk = handle.read(read_size)
-            chunks.append(chunk)
-            newline_count += chunk.count(b"\n")
-
-    data = b"".join(reversed(chunks))
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    return lines[-max_lines:]
-
-
 def _replace_stale(status: AgentStatus, stale: bool) -> AgentStatus:
     if status.stale == stale:
         return status
@@ -1528,6 +1634,7 @@ def _replace_stale(status: AgentStatus, stale: bool) -> AgentStatus:
         message=status.message,
         origin=status.origin,
         stale=stale,
+        t3_link=status.t3_link,
     )
 
 
@@ -1547,16 +1654,16 @@ def _replace_mode(status: AgentStatus, mode: AgentMode) -> AgentStatus:
         message=status.message,
         origin=status.origin,
         stale=status.stale,
+        t3_link=status.t3_link,
     )
 
 
 def title_from_event(record: HookEvent) -> str | None:
-    if record.provider == "codex":
-        title = codex_session_title(record.session_id)
-        if title:
-            return title
+    return provider_session_title(record) or prompt_title_from_event(record)
 
-    if record.event_name != "UserPromptSubmit":
+
+def prompt_title_from_event(record: HookEvent) -> str | None:
+    if record.event_name not in {"UserPromptSubmit", "PreInvocation"}:
         return None
     return summarize_prompt(record.raw.get("prompt"))
 
@@ -1663,14 +1770,15 @@ def display_name_from_parts(
     short_id: str,
     fallback: str,
 ) -> str:
+    suffix = f" ({short_id})" if short_id else ""
     if project and title:
         if normalized_name_part(project) == normalized_name_part(title):
-            return truncate_text(f"{title} ({short_id})", 96)
-        return truncate_text(f"{project}: {title} ({short_id})", 96)
+            return truncate_text(f"{title}{suffix}", 96)
+        return truncate_text(f"{project}: {title}{suffix}", 96)
     if title:
-        return truncate_text(f"{title} ({short_id})", 96)
+        return truncate_text(f"{title}{suffix}", 96)
     if project:
-        return truncate_text(f"{project} ({short_id})", 96)
+        return truncate_text(f"{project}{suffix}", 96)
     return fallback
 
 
@@ -1691,16 +1799,6 @@ def project_name(cwd: str | None) -> str | None:
             # Their display metadata must not prevent status accounting.
             continue
     return path.name or cwd
-
-
-def truncate_text(text: str, max_len: int) -> str:
-    if len(text) <= max_len:
-        return text
-    trimmed = text[: max_len - 1].rstrip()
-    boundary = max(trimmed.rfind(" "), trimmed.rfind(","), trimmed.rfind(";"))
-    if boundary >= max_len // 2:
-        trimmed = trimmed[:boundary].rstrip()
-    return f"{trimmed}..."
 
 
 def _tool_response_looks_failed(response: object) -> bool:

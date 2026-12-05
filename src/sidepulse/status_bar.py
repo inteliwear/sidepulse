@@ -8,6 +8,8 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -23,6 +25,7 @@ try:
         NSAppearanceNameDarkAqua,
         NSAlert,
         NSAlertFirstButtonReturn,
+        NSAlertSecondButtonReturn,
         NSAffineTransform,
         NSBackingStoreBuffered,
         NSBezierPath,
@@ -30,6 +33,9 @@ try:
         NSButton,
         NSButtonTypeSwitch,
         NSColor,
+        NSDatePicker,
+        NSHourMinuteDatePickerElementFlag,
+        NSTextFieldAndStepperDatePickerStyle,
         NSCompositingOperationSourceOver,
         NSCompositingOperationSourceIn,
         NSEventTrackingRunLoopMode,
@@ -63,13 +69,14 @@ try:
         NSWorkspace,
         NSWorkspaceWillSleepNotification,
         NSWorkspaceDidWakeNotification,
+        NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
         NSWindow,
         NSWindowStyleMaskClosable,
         NSWindowStyleMaskMiniaturizable,
         NSWindowStyleMaskTitled,
         NSSquareStatusItemLength,
     )
-    from Foundation import NSMutableAttributedString, NSRunLoop, NSRunLoopCommonModes, NSObject, NSString, NSTimer, NSURL
+    from Foundation import NSDate, NSMutableAttributedString, NSRunLoop, NSRunLoopCommonModes, NSObject, NSString, NSTimer, NSTimeZone, NSURL
 except ImportError as exc:  # pragma: no cover - only exercised on non-macOS setups.
     raise SystemExit(
         f"The status-bar app requires PyObjC/AppKit ({exc}):\n"
@@ -108,17 +115,26 @@ from .firmware_status import FirmwareStatus, FirmwareStatusReader, install_updat
 from .update import BuildInfo, GITHUB_MAIN_URL
 from .ipc import UICommandServer
 from .program_transport import daemon_command, write_daemon_program as write_led_program
+from .herdr import (
+    configure_plugin as configure_herdr_plugin,
+    detect_config as detect_herdr_config,
+    executable_path as herdr_executable_path,
+)
 from .install import (
+    configure_t3code_monitoring,
+    configure_antigravity_hooks,
     install_claude_hooks,
     install_codex_hooks,
     install_cursor_hooks,
     install_grok_hooks,
     install_junie_hooks,
+    install_opencode_plugin,
     uninstall_claude_hooks,
     uninstall_codex_hooks,
     uninstall_cursor_hooks,
     uninstall_grok_hooks,
     uninstall_junie_hooks,
+    uninstall_opencode_plugin,
 )
 from .led_status import (
     led_count_for_target,
@@ -140,16 +156,21 @@ from .lid_sleep import (
     sleep_helper_install_command,
     sleep_helper_installed,
 )
-from .models import AgentMode, AgentStatus, MODE_LABELS, provider_label
+from .antigravity_opener import run_antigravity_helper
+from .agent_terminal import AgentTerminal, claude_session_terminal, junie_session_terminal
+from .junie_index import junie_session_info
+from .models import AgentMode, AgentStatus, MODE_LABELS, REMOTE_HERDR_ORIGIN, provider_label
 from .daemon_runtime import lid_closed_led_state_should_hold
 from .magsafe import MAGSAFE_DEVICE_ID, MAGSAFE_DEVICE_NAME, MagSafeController
 from .providers import (
     ProviderConfig,
+    detect_antigravity_config,
     detect_claude_config,
     detect_codex_config,
     detect_cursor_config,
     detect_grok_config,
     detect_junie_config,
+    detect_opencode_config,
     default_state_dir,
 )
 from .sd_eject_guard_launch import (
@@ -158,15 +179,25 @@ from .sd_eject_guard_launch import (
     sd_eject_guard_installed,
     uninstall_sd_eject_guard,
 )
+from .service_launch import service_is_running, stop_service
 from .session_actions import (
     SESSION_OPEN_APP,
+    SESSION_OPEN_JETBRAINS,
+    SESSION_OPEN_T3,
     SESSION_OPEN_TERMINAL,
     SESSION_OPEN_VSCODE,
-    available_session_open_actions,
+    SessionOpenTarget,
+    available_session_open_targets,
     default_session_open_action,
+    default_session_open_target,
+    is_t3_origin,
+    jetbrains_terminal_ide,
+    preferred_session_open_actions,
     session_open_action_label,
+    session_open_origin,
     session_open_target,
 )
+from .text_utils import truncate_text
 from .settings import (
     ANIMATION_STATE_LID_CLOSED,
     ANIMATION_STATE_LID_OPEN,
@@ -186,6 +217,11 @@ from .settings import (
     AGENT_ANIMATION_LID_CLOSED,
     AGENT_ANIMATION_LID_OPEN,
     AGENT_ANIMATION_MODES,
+    AGENT_ANIMATION_NEON_ATTENTION,
+    AGENT_ANIMATION_NEON_COMPLETE,
+    AGENT_ANIMATION_NEON_IDLE,
+    AGENT_ANIMATION_NEON_LID_OPEN,
+    AGENT_ANIMATION_NEON_ROLL,
     AGENT_ANIMATION_NIGHT_RIDER,
     AGENT_ANIMATION_IMMEDIATE_OFF,
     AGENT_ANIMATION_SLOW_OFF,
@@ -196,9 +232,8 @@ from .settings import (
     AGENT_ANIMATION_PURPLE_TIDE,
     AGENT_ANIMATION_SOLID_GREEN,
     AGENT_ANIMATION_BUILT_IN_PROFILE_IDS,
-    DEFAULT_IDLE_TIMEOUT_SECONDS,
     DEFAULT_HISTORY_TIMEFRAME_SECONDS,
-    DEFAULT_RECENT_SESSION_RETENTION_SECONDS,
+    DEFAULT_SESSION_TIMEOUT_SECONDS,
     DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT,
     HISTORY_TIMEFRAME_1H_SECONDS,
     HISTORY_TIMEFRAME_6H_SECONDS,
@@ -225,6 +260,7 @@ from .settings import (
     TERMINAL_APP_WARP,
     TERMINAL_APP_WEZTERM,
     AgentMonitorSettings,
+    DarkHours,
     LedAnimationSetting,
     agent_animation_profile_document,
     agent_animation_profile_id,
@@ -237,7 +273,9 @@ from .settings import (
     save_settings,
     with_imported_agent_animation_profile,
 )
+from .program_status import RECENT_SESSION_LIMIT, SESSION_CLOSED_EVENT
 from .status_bar_launch import install_launch_agent, launch_agent_installed
+from .status_icon import NativeStatusIconRenderer
 
 
 @dataclass(frozen=True)
@@ -372,11 +410,11 @@ STATUS_BAR_KEEPALIVE_VOLUME_NAMES = (
 STATUS_BAR_REFRESH_SECONDS = 2.0
 STATUS_HISTORY_SAMPLE_SECONDS = 15.0
 STATUS_BAR_DEVICE_POLL_SECONDS = 2.0
-STATUS_BAR_SESSION_HISTORY_LIMIT = 10
 SIDEPULSE_NOTCH_FEATURE_ENABLED = True
 STATUS_BAR_MAX_LINES_PER_SOURCE = 500
 SETTINGS_WINDOW_WIDTH = 680
 SETTINGS_WINDOW_HEIGHT = 560
+SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 80
 SETTINGS_ANIMATIONS_WINDOW_WIDTH = 720
 SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 500
 SETTINGS_TAB_Y = 44
@@ -495,12 +533,16 @@ class StatusBarController(NSObject):
             return None
 
         self.settings = load_settings()
+        self.antigravity_open_queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-opener")
         self.app_build = BuildInfo.current()
         self.open_settings_on_launch = False
         self.monitor = self.build_monitor()
         self.event_server = None
+        self.daemon_recovery_thread = None
         self.status_item = None
         self.status_icon_timer = None
+        self.status_icon_renderer = None
+        self.status_icon_native_failed = False
         self.tracking_status_menu = None
         self.timer = None
         self.device_timer = None
@@ -561,10 +603,12 @@ class StatusBarController(NSObject):
         )
         button = self.status_item.button()
         button.setTitle_("")
-        button.setImage_(image_for_symbol(STATE_IDLE.symbol, STATE_IDLE.label))
-        button.setToolTip_("SidePulse Agent Monitor: Idle")
-        button.setAccessibilityLabel_("SidePulse Agent Monitor: Idle")
         self.status_item.setVisible_(self.settings.show_menu_bar_icon)
+        self.set_status(STATE_IDLE)
+        NSWorkspace.sharedWorkspace().notificationCenter().addObserver_selector_name_object_(
+            self, "statusIconAccessibilityChanged:",
+            NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, None,
+        )
         log_status_bar("status item created")
 
         self.refresh_(None)
@@ -598,6 +642,7 @@ class StatusBarController(NSObject):
         except Exception as exc:
             log_status_bar(f"refresh error: {exc}")
             self.set_status(STATE_ASK)
+            self.refresh_t3_monitoring({})
             battery_snapshot = self.read_battery_snapshot()
             self.sync_leds(AgentMode.BLOCKED_ERROR, battery_snapshot, LED_DISPLAY_AGENT)
             self.status_item.setMenu_(build_error_menu(exc, self))
@@ -612,6 +657,7 @@ class StatusBarController(NSObject):
 
         self.daemon_unavailable_since = time.monotonic()
         self.last_snapshot = snapshot
+        self.refresh_t3_monitoring()
         battery_snapshot = self.read_battery_snapshot()
         state = state_for_mode(snapshot.aggregate.mode)
         self.observe_connected_devices()
@@ -770,6 +816,14 @@ class StatusBarController(NSObject):
         menu.popUpMenuPositioningItem_atLocation_inView_(None, (0, height), sender)
 
     @objc.IBAction
+    def reviewAntigravityAccess_(self, sender):
+        status = sender.representedObject()
+        if not isinstance(status, AgentStatus):
+            return
+        if confirm_antigravity_access():
+            self.antigravity_open_queue.submit(self.open_antigravity_conversation, status.session_id, True)
+
+    @objc.IBAction
     def openSessionWithAction_(self, sender):
         payload = sender.representedObject()
         if not isinstance(payload, dict):
@@ -787,16 +841,19 @@ class StatusBarController(NSObject):
         action = payload.get("action")
         if not isinstance(provider, str) or not isinstance(action, str):
             return
+        label = "T3 Code" if provider == "t3code" else provider.title()
         try:
-            self.settings = self.settings.with_provider_session_open_action(provider, action)
+            self.settings = self.settings.with_provider_session_open_action(
+                provider, None if action == "automatic" else action
+            )
             save_settings(self.settings)
         except Exception as exc:
-            self.set_settings_message(f"Could not save {provider.title()} opener: {exc}")
+            self.set_settings_message(f"Could not save {label} opener: {exc}")
             self.settings = load_settings()
             self.refresh_settings_window()
             return
         self.set_settings_message(
-            f"{provider.title()} sessions: "
+            f"{label} sessions: "
             f"{provider_open_action_label(provider, action, self.settings)}."
         )
 
@@ -881,6 +938,40 @@ class StatusBarController(NSObject):
         self.refresh_settings_window()
 
     @objc.IBAction
+    def saveDarkHours_(self, _sender):
+        controls = self.settings_fields["dark_hours"]
+        schedule = DarkHours(
+            enabled=checkbox_is_on(controls["enabled"]),
+            start_minute=dark_hours_picker_minute(controls["start"]),
+            end_minute=dark_hours_picker_minute(controls["end"]),
+            weekdays=tuple(i for i, button in enumerate(controls["weekdays"]) if checkbox_is_on(button)),
+            allow_waiting=checkbox_is_on(controls["allow_waiting"]),
+            allow_error=checkbox_is_on(controls["allow_error"]),
+        )
+        try:
+            settings = replace(load_settings(), dark_hours=schedule)
+            save_settings(settings)
+        except OSError as exc:
+            refresh_dark_hours_controls(controls, self.settings.dark_hours)
+            self.set_settings_message(f"Could not save Dark Hours: {exc}")
+            return
+        self.settings = settings
+        refresh_dark_hours_controls(controls, schedule)
+        self.set_settings_message("")
+
+    @objc.IBAction
+    def setHideSessionsOnExit_(self, sender):
+        settings = self.settings.with_hide_sessions_on_exit(checkbox_is_on(sender))
+        try:
+            save_settings(settings)
+        except OSError as exc:
+            self.set_settings_message(f"Could not save the session exit setting: {exc}")
+            set_checkbox_state(sender, self.settings.hide_sessions_on_exit)
+            return
+        self.settings = settings
+        self.refresh_(None)
+
+    @objc.IBAction
     def openSetup_(self, _sender):
         self.show_setup_window()
 
@@ -929,12 +1020,62 @@ class StatusBarController(NSObject):
         self.update_hooks("cursor", install=False)
 
     @objc.IBAction
+    def installAntigravityHooks_(self, _sender):
+        self.update_hooks("antigravity", install=True)
+
+    @objc.IBAction
+    def uninstallAntigravityHooks_(self, _sender):
+        self.update_hooks("antigravity", install=False)
+
+    @objc.IBAction
     def installJunieHooks_(self, _sender):
         self.update_hooks("junie", install=True)
 
     @objc.IBAction
     def uninstallJunieHooks_(self, _sender):
         self.update_hooks("junie", install=False)
+
+    @objc.IBAction
+    def installOpenCodePlugin_(self, _sender):
+        self.update_hooks("opencode", install=True)
+
+    @objc.IBAction
+    def uninstallOpenCodePlugin_(self, _sender):
+        self.update_hooks("opencode", install=False)
+
+    @objc.IBAction
+    def installHerdrPlugin_(self, _sender):
+        self.update_herdr_plugin(uninstall=False)
+
+    @objc.IBAction
+    def uninstallHerdrPlugin_(self, _sender):
+        self.update_herdr_plugin(uninstall=True)
+
+    @objc.IBAction
+    def installT3CodeMonitoring_(self, _sender):
+        self.update_t3code_monitoring(True)
+
+    @objc.IBAction
+    def uninstallT3CodeMonitoring_(self, _sender):
+        self.update_t3code_monitoring(False)
+
+    def update_t3code_monitoring(self, enabled: bool) -> None:
+        try:
+            configure_t3code_monitoring(enabled)
+            self.settings = load_settings()
+            message = f"T3 Code monitoring {'enabled' if enabled else 'disabled'}."
+        except OSError as exc:
+            message = f"Could not update T3 Code monitoring: {exc}"
+        self.set_settings_message(message)
+        self.refresh_settings_window()
+
+    def update_herdr_plugin(self, *, uninstall: bool) -> None:
+        try:
+            message = configure_herdr_plugin(uninstall=uninstall)
+        except Exception as exc:
+            message = f"Herdr plugin setup failed: {exc}"
+        self.set_settings_message(message)
+        self.refresh_settings_window()
 
     @objc.IBAction
     def toggleCodexTranscripts_(self, sender):
@@ -1121,12 +1262,43 @@ class StatusBarController(NSObject):
 
     @objc.IBAction
     def quit_(self, _sender):
+        NSApp.activateIgnoringOtherApps_(True)
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Also stop the SidePulse background service?")
+        alert.setInformativeText_("Keeping the service running lets SidePulse continue monitoring sessions and updating devices.")
+        alert.addButtonWithTitle_("Quit Status Bar Only")
+        alert.addButtonWithTitle_("Stop Service and Quit")
+        alert.addButtonWithTitle_("Cancel").setKeyEquivalent_("\x1b")
+        choice = alert.runModal()
+        if choice == NSAlertSecondButtonReturn:
+            # Finish any pending recovery before unloading the service.
+            if self.daemon_recovery_thread is not None:
+                self.daemon_recovery_thread.join()
+            try:
+                if not stop_service() and service_is_running():
+                    raise RuntimeError("The background service is still running.")
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                error = NSAlert.alloc().init()
+                error.setMessageText_("Couldn’t stop the SidePulse background service")
+                error.setInformativeText_(str(exc))
+                error.runModal()
+                return
+        elif choice != NSAlertFirstButtonReturn:
+            return
         NSApp.terminate_(self)
 
     def applicationWillTerminate_(self, _notification):
-        NSWorkspace.sharedWorkspace().notificationCenter().removeObserver_(self)
+        center = NSWorkspace.sharedWorkspace().notificationCenter()
+        for name in (
+            NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+            NSWorkspaceWillSleepNotification,
+            NSWorkspaceDidWakeNotification,
+        ):
+            center.removeObserver_name_object_(self, name, None)
         self.magsafe.stop()
         self.stop_status_icon_animation()
+        if self.status_icon_renderer is not None:
+            self.status_icon_renderer.close()
         self.stop_agent_animation_preview_timer()
         self.stop_event_server()
 
@@ -1138,8 +1310,6 @@ class StatusBarController(NSObject):
         button = self.status_item.button()
         if button is None:
             return
-        button.setTitle_("")
-        button.setImage_(image_for_symbol(state.symbol, state.label))
         label = f"SidePulse Agent Monitor: {state.label}"
         if self.device_errors:
             label += " — LED output failed"
@@ -1151,12 +1321,12 @@ class StatusBarController(NSObject):
 
     def menuWillOpen_(self, menu):
         self.tracking_status_menu = menu
-        self.update_status_icon_animation()
+        self.update_status_menu_icons()
 
     def menuDidClose_(self, menu):
         if self.tracking_status_menu == menu:
             self.tracking_status_menu = None
-        self.update_status_icon_animation()
+        self.update_status_menu_icons()
 
     def stop_status_icon_animation(self) -> None:
         if self.status_icon_timer is not None:
@@ -1164,25 +1334,68 @@ class StatusBarController(NSObject):
             self.status_icon_timer = None
 
     @objc.IBAction
-    def animateStatusIcons_(self, _timer):
+    def animateStatusMenuIcons_(self, _timer):
+        self.update_status_menu_icons()
+
+    @objc.IBAction
+    def statusIconAccessibilityChanged_(self, _notification):
+        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+            "refreshStatusIconAnimation:", None, False,
+        )
+
+    @objc.IBAction
+    def refreshStatusIconAnimation_(self, _sender):
         self.update_status_icon_animation()
 
     def update_status_icon_animation(self) -> None:
-        visible = self.status_item is not None and self.status_item.isVisible()
+        if self.status_item is not None:
+            renderer = self.status_icon_renderer
+            if self.status_item.isVisible():
+                button = self.status_item.button()
+                if button is not None:
+                    if renderer is None and not self.status_icon_native_failed:
+                        renderer = NativeStatusIconRenderer(
+                            button, duration=STATUS_ICON_FRAME_SECONDS * STATUS_ICON_FRAME_COUNT,
+                        )
+                        self.status_icon_renderer = renderer
+                    self.update_status_button_icon(button, renderer)
+            elif renderer is not None:
+                renderer.hide()
+        self.update_status_menu_icons()
+
+    def update_status_button_icon(self, button, renderer) -> None:
+        state = self.current_state
+        motion = None
+        if renderer is not None and not NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion():
+            motion = {STATE_WORKING: "spin", STATE_ASK: "pulse"}.get(state)
+        static_icon = image_for_symbol(state.symbol, state.label)
+        if renderer is not None:
+            try:
+                image = animated_status_icon(state, 0) if motion else static_icon
+                renderer.update(image, motion)
+                return
+            except Exception as exc:
+                log_status_bar(f"native status icon unavailable: {exc}")
+                renderer.close()
+                self.status_icon_renderer = None
+                self.status_icon_native_failed = True
+        if button.image() != static_icon:
+            button.setImage_(static_icon)
+
+    def update_status_menu_icons(self) -> None:
         rows = []
         if self.tracking_status_menu is not None:
             for item in self.tracking_status_menu.itemArray():
                 status = item.representedObject()
                 if isinstance(status, AgentStatus) and item.action() == "openSessionPrimary:":
                     rows.append((item, status))
-        motion = not NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-        animated = motion and (
-            (visible and self.current_state in (STATE_WORKING, STATE_ASK))
-            or any(state_for_mode(status.mode) in (STATE_WORKING, STATE_ASK) for _, status in rows)
+        animated = (
+            any(state_for_mode(status.mode) in (STATE_WORKING, STATE_ASK) for _, status in rows)
+            and not NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion()
         )
         if animated and self.status_icon_timer is None:
             self.status_icon_timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
-                STATUS_ICON_FRAME_SECONDS, self, "animateStatusIcons:", None, True,
+                STATUS_ICON_FRAME_SECONDS, self, "animateStatusMenuIcons:", None, True,
             )
             self.status_icon_timer.setTolerance_(0.005)
             run_loop = NSRunLoop.mainRunLoop()
@@ -1191,20 +1404,15 @@ class StatusBarController(NSObject):
         elif not animated:
             self.stop_status_icon_animation()
 
-        frame = int(time.monotonic() / STATUS_ICON_FRAME_SECONDS) % STATUS_ICON_FRAME_COUNT
-        if visible:
-            state = self.current_state
-            icon = (
-                animated_status_icon(state, frame)
-                if animated and state in (STATE_WORKING, STATE_ASK)
-                else image_for_symbol(state.symbol, state.label)
-            )
-            self.status_item.button().setImage_(icon)
         if rows:
+            frame = (
+                int(time.monotonic() / STATUS_ICON_FRAME_SECONDS) % STATUS_ICON_FRAME_COUNT
+                if animated else None
+            )
             dark_mode = is_dark_appearance(self.tracking_status_menu.effectiveAppearance())
             for item, status in rows:
                 item.setImage_(session_row_icon_for_status(
-                    status, frame if animated else None, dark_mode=dark_mode,
+                    status, frame, dark_mode=dark_mode,
                 ))
 
     def build_monitor(self):
@@ -1254,7 +1462,8 @@ class StatusBarController(NSObject):
             self.settings_window = build_settings_window(self)
         self.refresh_settings_window()
         self.settings_window.makeKeyAndOrderFront_(None)
-        self.start_agent_animation_preview_timer()
+        if self.animation_previews_visible():
+            self.start_agent_animation_preview_timer()
         NSApp.activateIgnoringOtherApps_(True)
 
     def tabView_didSelectTabViewItem_(self, tab_view, tab_item) -> None:
@@ -1262,13 +1471,14 @@ class StatusBarController(NSObject):
         if window is None:
             return
         identifier = str(tab_item.identifier())
+        if identifier == "animations" and window.isVisible():
+            self.start_agent_animation_preview_timer()
         if identifier == 'history' and self.settings_window is not None:
             self.refresh_history_chart()
-        height = (
-            SETTINGS_ANIMATIONS_WINDOW_HEIGHT
-            if identifier == "animations"
-            else SETTINGS_WINDOW_HEIGHT
-        )
+        height = {
+            "agents": SETTINGS_AGENTS_WINDOW_HEIGHT,
+            "animations": SETTINGS_ANIMATIONS_WINDOW_HEIGHT,
+        }.get(identifier, SETTINGS_WINDOW_HEIGHT)
         width = (
             SETTINGS_ANIMATIONS_WINDOW_WIDTH
             if identifier == "animations"
@@ -1292,6 +1502,13 @@ class StatusBarController(NSObject):
         if message is not None:
             message.setFrameSize_((width - 48, 22))
         window.center()
+
+    def animation_previews_visible(self) -> bool:
+        return (
+            self.settings_window is not None and self.settings_window.isVisible()
+            and str(self.settings_fields["tabs"].selectedTabViewItem().identifier()) == "animations"
+        )
+
     def start_agent_animation_preview_timer(self) -> None:
         if self.agent_animation_preview_timer is not None:
             return
@@ -1319,9 +1536,7 @@ class StatusBarController(NSObject):
 
     @objc.IBAction
     def redrawAgentAnimationPreviews_(self, _sender):
-        settings_visible = (
-            self.settings_window is not None and self.settings_window.isVisible()
-        )
+        settings_visible = self.animation_previews_visible()
         editor_visible = (
             self.agent_animation_editor_window is not None
             and self.agent_animation_editor_window.isVisible()
@@ -1380,9 +1595,42 @@ class StatusBarController(NSObject):
         self.set_setup_checkbox("launch", True, enabled=not launch_installed)
         self.set_setup_checkbox("eject_guard", True, enabled=not eject_installed)
         self.set_setup_checkbox("sleep_helper", True, enabled=not sleep_installed)
+        herdr_available = bool(herdr_executable_path())
+        herdr = detect_herdr_config()
+        set_field_value(self.setup_fields.get("herdr_status"), hook_status_text(herdr))
+        self.set_setup_checkbox("herdr", herdr_available, enabled=herdr_available and not herdr.hooks_enabled)
+        self.set_setup_checkbox("t3code", True, enabled=not self.settings.t3code_enabled)
         eject_uninstall = self.setup_buttons.get("eject_guard_uninstall")
         if eject_uninstall is not None:
             eject_uninstall.setEnabled_(eject_installed)
+        self.refresh_t3_monitoring()
+
+    def refresh_t3_monitoring(self, runtime=None) -> None:
+        setup_status = self.setup_fields.get("t3code_status")
+        agents_status = self.settings_fields.get("t3code_status")
+        detail_status = self.settings_fields.get("t3code_diagnostics_status")
+        if all(field is None for field in (setup_status, agents_status, detail_status)):
+            return
+
+        from .t3code import monitoring_status, monitoring_status_label
+
+        runtime = getattr(self.monitor, "runtime", {}) if runtime is None else runtime
+        status = runtime.get("t3code")
+        if status is None:
+            status = monitoring_status(enabled=self.settings.t3code_enabled)
+        label = monitoring_status_label(status)
+        set_field_value(setup_status, label)
+        set_field_value(agents_status, label)
+        set_field_value(detail_status, label)
+        log_path = self.settings_fields.get("t3code_log_directory")
+        if log_path is not None:
+            directory = status["log_directory"]
+            set_field_value(log_path, f"Provider logs: {directory}")
+            log_path.setToolTip_(directory)
+        links = ""
+        if status.get("files_read") is not None:
+            links = "Thread links: available" if status["thread_links_available"] else "Thread links: waiting for environment ID"
+        set_field_value(self.settings_fields.get("t3code_links"), links)
 
     def set_setup_checkbox(self, key: str, checked: bool, *, enabled: bool) -> None:
         button = self.setup_buttons.get(key)
@@ -1418,6 +1666,20 @@ class StatusBarController(NSObject):
                 opened_sleep_installer = True
             except Exception as exc:
                 errors.append(f"Sleep prevention installer failed: {exc}")
+
+        if checkbox_is_on(self.setup_buttons.get("herdr")) and not detect_herdr_config().hooks_enabled:
+            try:
+                messages.append(configure_herdr_plugin())
+            except Exception as exc:
+                errors.append(f"Herdr plugin setup failed: {exc}")
+
+        if checkbox_is_on(self.setup_buttons.get("t3code")) and not self.settings.t3code_enabled:
+            try:
+                configure_t3code_monitoring(True)
+                self.settings = load_settings()
+                messages.append("T3 Code monitoring enabled.")
+            except OSError as exc:
+                errors.append(f"T3 Code monitoring setup failed: {exc}")
 
         if errors:
             set_field_value(self.setup_fields.get("message"), "  ".join(errors))
@@ -1477,16 +1739,29 @@ class StatusBarController(NSObject):
         if self.settings_window is None:
             return
 
+        if controls := self.settings_fields.get("dark_hours"):
+            refresh_dark_hours_controls(controls, self.settings.dark_hours)
+
         set_checkbox_state(
             self.settings_buttons.get("show_menu_bar_icon"),
             self.settings.show_menu_bar_icon,
+        )
+
+        set_checkbox_state(
+            self.settings_buttons.get("hide_sessions_on_exit"), self.settings.hide_sessions_on_exit,
         )
 
         codex = detect_codex_config()
         claude = detect_claude_config()
         grok = detect_grok_config()
         cursor = detect_cursor_config()
+        set_field_value(
+            self.settings_fields.get("antigravity_hook_status"),
+            hook_status_text(detect_antigravity_config()),
+        )
         junie = detect_junie_config()
+        opencode = detect_opencode_config()
+        self.refresh_t3_monitoring()
         set_field_value(
             self.settings_fields.get("codex_hook_status"),
             hook_status_text(codex),
@@ -1506,6 +1781,14 @@ class StatusBarController(NSObject):
         set_field_value(
             self.settings_fields.get("junie_hook_status"),
             hook_status_text(junie),
+        )
+        set_field_value(
+            self.settings_fields.get("opencode_hook_status"),
+            hook_status_text(opencode),
+        )
+        set_field_value(
+            self.settings_fields.get("herdr_hook_status"),
+            hook_status_text(detect_herdr_config()),
         )
         set_field_value(
             self.settings_fields.get("settings_path"),
@@ -1556,7 +1839,7 @@ class StatusBarController(NSObject):
                 and self.selected_agent_animation_profile_id
                 not in AGENT_ANIMATION_BUILT_IN_PROFILE_IDS
             )
-        for provider in ("codex", "claude", "grok"):
+        for provider in ("codex", "claude", "grok", "junie", "t3code"):
             popup = self.settings_fields.get(f"{provider}_session_opener")
             if popup is not None:
                 refresh_provider_opener_popup(
@@ -1595,12 +1878,8 @@ class StatusBarController(NSObject):
             f"{opened.duration_seconds:g}",
         )
         set_text_control_value(
-            self.settings_fields.get("recent_session_retention_hours"),
-            f"{self.settings.recent_session_retention_seconds / 3600:g}",
-        )
-        set_text_control_value(
-            self.settings_fields.get("idle_timeout_minutes"),
-            f"{self.settings.idle_timeout_seconds / 60:g}",
+            self.settings_fields.get("session_timeout_minutes"),
+            f"{self.settings.session_timeout_seconds / 60:g}",
         )
         set_text_control_value(
             self.settings_fields.get("sleep_prevention_min_battery_percent"),
@@ -1717,10 +1996,14 @@ class StatusBarController(NSObject):
                 result = install_cursor_hooks()
             elif provider == "cursor":
                 result = uninstall_cursor_hooks()
+            elif provider == "antigravity":
+                result = configure_antigravity_hooks(uninstall=not install)
             elif provider == "junie" and install:
                 result = install_junie_hooks()
             elif provider == "junie":
                 result = uninstall_junie_hooks()
+            elif provider == "opencode":
+                result = install_opencode_plugin() if install else uninstall_opencode_plugin()
             else:
                 raise ValueError(f"Unsupported hook provider: {provider}")
         except Exception as exc:
@@ -1731,7 +2014,12 @@ class StatusBarController(NSObject):
         action = "installed" if install else "removed"
         if not result.changed:
             action = "already installed" if install else "already removed"
-        message = f"{provider.title()} hooks {action}."
+        if provider == "opencode":
+            message = f"OpenCode plugin {result.note or action}."
+            if result.changed:
+                message += " Restart OpenCode to apply the change."
+        else:
+            message = f"{provider.title()} hooks {action}."
         if provider == "codex" and install and result.changed:
             message += " Restart Codex to activate them in new sessions."
         self.set_settings_message(message)
@@ -1757,19 +2045,13 @@ class StatusBarController(NSObject):
         self.refresh_(None)
 
     def save_agent_list_timing_from_fields(self) -> None:
-        retention_text = text_control_value(
-            self.settings_fields.get("recent_session_retention_hours")
-        )
-        idle_text = text_control_value(self.settings_fields.get("idle_timeout_minutes"))
+        timeout_text = text_control_value(self.settings_fields.get("session_timeout_minutes"))
         battery_text = text_control_value(
             self.settings_fields.get("sleep_prevention_min_battery_percent")
         )
         try:
-            retention_hours = float(retention_text) if retention_text else (
-                DEFAULT_RECENT_SESSION_RETENTION_SECONDS / 3600
-            )
-            idle_minutes = float(idle_text) if idle_text else (
-                DEFAULT_IDLE_TIMEOUT_SECONDS / 60
+            timeout_minutes = float(timeout_text) if timeout_text else (
+                DEFAULT_SESSION_TIMEOUT_SECONDS / 60
             )
             min_battery_percent = float(battery_text) if battery_text else (
                 DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
@@ -1778,15 +2060,12 @@ class StatusBarController(NSObject):
             self.set_settings_message("Advanced settings must be numeric.")
             return
 
-        if not all(math.isfinite(value) for value in (retention_hours * 3600, idle_minutes * 60, min_battery_percent)):
+        if not all(math.isfinite(value) for value in (timeout_minutes * 60, min_battery_percent)):
             self.set_settings_message("Advanced settings must be finite numbers.")
             return
 
         try:
-            settings = self.settings.with_agent_list_timing(
-                recent_session_retention_seconds=retention_hours * 3600,
-                idle_timeout_seconds=idle_minutes * 60,
-            )
+            settings = self.settings.with_session_timeout(timeout_minutes * 60)
             settings = settings.with_sleep_prevention_battery_safeguard(
                 min_battery_percent
             )
@@ -2164,15 +2443,32 @@ class StatusBarController(NSObject):
         if not isinstance(status, AgentStatus):
             return
         provider = status.provider.lower()
-        requested_action = (
-            action
-            or self.settings.session_open_action(provider, status.origin)
-            or default_session_open_action(status)
-        )
-        target = session_open_target(status, requested_action)
+        open_origin = session_open_origin(status)
+        requested_action = action or self.settings.session_open_action(provider, open_origin)
+        prefer_host = is_t3_origin(open_origin) or jetbrains_terminal_ide(status) is not None
+
+        def focus_live_terminal() -> bool:
+            lookup = {"junie": junie_session_terminal, "claude": claude_session_terminal}.get(provider)
+            terminal = lookup(status.session_id) if lookup else None
+            if terminal is None:
+                return False
+            if not focus_agent_terminal(terminal, provider=provider, session_id=status.session_id):
+                self.set_settings_message(
+                    f"{provider_label(provider)} is running, but its terminal tab could not be selected."
+                )
+            return True
+
+        if not prefer_host and action in {None, SESSION_OPEN_TERMINAL} and focus_live_terminal():
+            return
+
+        target = session_open_target(status, requested_action) if requested_action else None
         if target is None:
-            requested_action = default_session_open_action(status)
-            target = session_open_target(status, requested_action)
+            default = default_session_open_target(status, skip_action=requested_action)
+            if default is not None:
+                requested_action, target = default
+
+        if prefer_host and requested_action == SESSION_OPEN_TERMINAL and focus_live_terminal():
+            return
         if target is None:
             self.set_settings_message(f"No open action available for {status.display_name}.")
             return
@@ -2187,6 +2483,21 @@ class StatusBarController(NSObject):
                 custom_terminal_path=self.settings.custom_terminal_path,
                 session_hints=terminal_session_hints(status),
             )
+        elif kind == "antigravity":
+            request_access = False
+            if not self.settings.antigravity_access_explained and antigravity_access_missing():
+                request_access = confirm_antigravity_access()
+                self.settings = replace(self.settings, antigravity_access_explained=True)
+                try:
+                    save_settings(self.settings)
+                except OSError as exc:
+                    log_status_bar(f"Could not remember the Antigravity permission choice: {exc}")
+            self.antigravity_open_queue.submit(self.open_antigravity_conversation, value, request_access)
+        elif kind == "ide":
+            args = ["open", "-a", value.app_path] if value.app_path else ["open", "-b", value.bundle_id]
+            if value.project_path:
+                args.append(value.project_path)
+            subprocess.Popen(args)
         else:
             self.set_settings_message(f"Unknown open action for {status.display_name}.")
             return
@@ -2196,12 +2507,37 @@ class StatusBarController(NSObject):
                 self.settings = self.settings.with_session_open_action(
                     provider,
                     requested_action,
-                    status.origin,
+                    open_origin,
                 )
                 save_settings(self.settings)
             except Exception as exc:
                 self.set_settings_message(f"Could not save open preference: {exc}")
                 self.settings = load_settings()
+
+    @objc.python_method
+    def open_antigravity_conversation(self, session_id: str, request_access: bool) -> None:
+        try:
+            subprocess.run(
+                ["/usr/bin/open", "-b", "com.google.antigravity"], check=True,
+                capture_output=True, timeout=8,
+            )
+            message = run_antigravity_helper(
+                "request-and-select" if request_access else "select", session_id,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log_status_bar(f"Antigravity session opening failed: {exc}")
+            message = "Could not open the conversation in the Antigravity app."
+        if message:
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "showAntigravityOpenError:", message, False,
+            )
+
+    def showAntigravityOpenError_(self, message):
+        self.set_settings_message(message)
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Open in Antigravity")
+        alert.setInformativeText_(message)
+        alert.runModal()
 
     def close_status_menu(self) -> None:
         try:
@@ -2674,9 +3010,8 @@ class StatusBarController(NSObject):
 
     @objc.IBAction
     def restartDaemon_(self, _sender):
-        if getattr(self, 'daemon_recovery_running', False):
+        if self.daemon_recovery_thread is not None and self.daemon_recovery_thread.is_alive():
             return
-        self.daemon_recovery_running = True
         self.next_daemon_recovery = time.monotonic() + 60
         def recover():
             try:
@@ -2686,9 +3021,8 @@ class StatusBarController(NSObject):
                     log_status_bar('Daemon could not be restarted: ' + result.detail)
             except Exception as exc:
                 log_status_bar(f'Daemon restart failed: {exc}')
-            finally:
-                self.daemon_recovery_running = False
-        threading.Thread(target=recover, daemon=True).start()
+        self.daemon_recovery_thread = threading.Thread(target=recover, daemon=True)
+        self.daemon_recovery_thread.start()
 
     def status_bar_devices(self, *, remember: bool = True) -> list[StatusBarDevice]:
         entries_by_id: dict[str, StatusBarDevice] = {}
@@ -2975,12 +3309,14 @@ def build_menu(snapshot, state: StatusBarState, target: StatusBarController) -> 
     add_app_info(menu, target)
     menu.addItem_(NSMenuItem.separatorItem())
 
-    menu.addItem_(disabled_menu_item("Agents"))
-
-    statuses = recent_statuses(snapshot, target.settings)
-    if not statuses:
-        menu.addItem_(disabled_menu_item("No recent sessions"))
-    else:
+    sections = [("Agents", recent_statuses(snapshot, target.settings))]
+    remote = recent_statuses(snapshot, target.settings, remote_herdr=True)
+    if remote:
+        sections.append(("Remote Herdr", remote))
+    for title, statuses in sections:
+        menu.addItem_(disabled_menu_item(title))
+        if not statuses:
+            menu.addItem_(disabled_menu_item("No recent sessions"))
         collision_keys = session_title_collision_keys(statuses)
         for status in statuses:
             session_item = build_session_menu_item(
@@ -3253,7 +3589,7 @@ def build_brightness_slider_item(
 
 def build_setup_window(target: StatusBarController) -> NSWindow:
     width = 620
-    height = 330
+    height = 412
     style = (
         NSWindowStyleMaskTitled
         | NSWindowStyleMaskClosable
@@ -3270,49 +3606,55 @@ def build_setup_window(target: StatusBarController) -> NSWindow:
     window.center()
     content = window.contentView()
 
-    add_label(content, "SidePulse", 24, 282, 180, 28)
-    add_label(content, "Finish setup for this Mac.", 24, 254, 340, 22)
+    add_label(content, "SidePulse", 24, 364, 180, 28)
+    add_label(content, "Finish setup for this Mac.", 24, 336, 340, 22)
 
     launch = add_checkbox(
         content,
         "Run at Login",
         32,
-        206,
+        288,
         190,
         24,
         target,
         "",
     )
-    add_label(content, "Start the menu-bar app automatically.", 56, 184, 300, 20)
-    launch_status = add_label(content, "", 380, 206, 140, 22)
+    add_label(content, "Start the menu-bar app automatically.", 56, 266, 300, 20)
+    launch_status = add_label(content, "", 380, 288, 140, 22)
 
     eject_guard = add_checkbox(
         content,
         SD_EJECT_GUARD_DISPLAY_NAME,
         32,
-        146,
+        228,
         300,
         24,
         target,
         "",
     )
-    add_label(content, "Keep SidePulse Pro/SidePulse Dot available after sleep.", 56, 124, 390, 20)
-    eject_status = add_label(content, "", 398, 146, 88, 22)
-    eject_uninstall = add_button(content, "Uninstall", 498, 142, 92, 28, target, "uninstallSdEjectGuard:")
+    add_label(content, "Keep SidePulse Pro/SidePulse Dot available after sleep.", 56, 206, 390, 20)
+    eject_status = add_label(content, "", 398, 228, 88, 22)
+    eject_uninstall = add_button(content, "Uninstall", 498, 224, 92, 28, target, "uninstallSdEjectGuard:")
 
     sleep_helper = add_checkbox(
         content,
         "Closed-Lid Sleep Prevention",
         32,
-        86,
+        168,
         260,
         24,
         target,
         "",
     )
-    add_label(content, "Open a one-time administrator setup in Terminal.", 56, 64, 360, 20)
-    sleep_status = add_label(content, "", 398, 86, 190, 22)
+    add_label(content, "Open a one-time administrator setup in Terminal.", 56, 146, 360, 20)
+    sleep_status = add_label(content, "", 398, 168, 190, 22)
 
+    herdr = add_checkbox(content, "Herdr", 32, 112, 260, 24, target, "")
+    add_label(content, "Show Herdr agent activity in SidePulse.", 56, 90, 320, 20)
+    herdr_status = add_label(content, "", 398, 112, 190, 22)
+
+    t3code = add_checkbox(content, "T3 Code", 32, 58, 168, 24, target, "")
+    t3code_status = add_label(content, "", 211, 58, 379, 22)
     message = add_label(content, "", 24, 36, width - 48, 20)
 
     add_button(content, "Skip", 392, 8, 84, 28, target, "skipFirstLaunchSetup:")
@@ -3322,6 +3664,8 @@ def build_setup_window(target: StatusBarController) -> NSWindow:
         "launch_status": launch_status,
         "eject_status": eject_status,
         "sleep_status": sleep_status,
+        "herdr_status": herdr_status,
+        "t3code_status": t3code_status,
         "message": message,
     }
     target.setup_buttons = {
@@ -3329,8 +3673,34 @@ def build_setup_window(target: StatusBarController) -> NSWindow:
         "eject_guard": eject_guard,
         "eject_guard_uninstall": eject_uninstall,
         "sleep_helper": sleep_helper,
+        "herdr": herdr,
+        "t3code": t3code,
     }
     return window
+
+
+def antigravity_access_missing() -> bool:
+    try:
+        return run_antigravity_helper("check") == "missing"
+    except (OSError, subprocess.SubprocessError) as exc:
+        log_status_bar(f"Could not check Antigravity accessibility access: {exc}")
+        return False
+
+
+def confirm_antigravity_access() -> bool:
+    alert = NSAlert.alloc().init()
+    alert.setMessageText_("Open the selected chat in Antigravity?")
+    alert.setInformativeText_(
+        "SidePulse can use Accessibility access to open ⌘K in Antigravity, type the chat title, and press Return. "
+        "In System Settings, enable SidePulse Chat Opener. If it’s missing, drag the selected "
+        "app from Finder into the list. Then click the session again.\n\n"
+        "Choose Open App Only to bring Antigravity forward. You can then press ⌘K to choose a chat. "
+        "You can change access later in System Settings → Privacy & Security → Accessibility."
+    )
+    alert.addButtonWithTitle_("Review Permission…")
+    decline = alert.addButtonWithTitle_("Open App Only")
+    decline.setKeyEquivalent_("\x1b")
+    return alert.runModal() == NSAlertFirstButtonReturn
 
 
 def confirm_linked_phone_removal(name: str) -> bool:
@@ -4046,7 +4416,7 @@ def rect_parts(rect) -> tuple[float, float, float, float]:
 
 def build_settings_window(target: StatusBarController) -> NSWindow:
     width = SETTINGS_WINDOW_WIDTH
-    height = SETTINGS_WINDOW_HEIGHT
+    height = SETTINGS_AGENTS_WINDOW_HEIGHT
     style = (
         NSWindowStyleMaskTitled
         | NSWindowStyleMaskClosable
@@ -4078,6 +4448,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         tab_width,
         tab_height,
     )
+    dark_hours_tab = add_settings_tab(tab_view, "dark_hours", "Dark Hours", tab_width, tab_height)
     behavior_tab = add_settings_tab(
         tab_view,
         "behavior",
@@ -4110,19 +4481,22 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     secondary_action_x = 500
     value_width = primary_action_x - value_x - 5
 
-    add_label(agents_tab, "Agent Hooks", section_x, 398, 200, 24)
+    add_label(agents_tab, "Agent Integrations", section_x, 504, 240, 24)
 
     def add_hook_row(
         title: str,
         y: int,
         install_selector: str,
         uninstall_selector: str,
+        *,
+        install_title: str = "Install",
+        uninstall_title: str = "Uninstall",
     ):
         add_label(agents_tab, title, label_x, y, 80, 22)
         status = add_label(agents_tab, "", value_x, y, value_width, 22)
         add_button(
             agents_tab,
-            "Install",
+            install_title,
             primary_action_x,
             y - 4,
             90,
@@ -4132,7 +4506,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         )
         add_button(
             agents_tab,
-            "Uninstall",
+            uninstall_title,
             secondary_action_x,
             y - 4,
             100,
@@ -4143,57 +4517,83 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         return status
 
     codex_status = add_hook_row(
-        "Codex", 364, "installCodexHooks:", "uninstallCodexHooks:"
+        "Codex", 470, "installCodexHooks:", "uninstallCodexHooks:"
     )
     claude_status = add_hook_row(
-        "Claude", 338, "installClaudeHooks:", "uninstallClaudeHooks:"
+        "Claude", 444, "installClaudeHooks:", "uninstallClaudeHooks:"
     )
     grok_status = add_hook_row(
-        "Grok", 312, "installGrokHooks:", "uninstallGrokHooks:"
+        "Grok", 418, "installGrokHooks:", "uninstallGrokHooks:"
     )
     cursor_status = add_hook_row(
-        "Cursor", 286, "installCursorHooks:", "uninstallCursorHooks:"
+        "Cursor", 392, "installCursorHooks:", "uninstallCursorHooks:"
     )
     junie_status = add_hook_row(
-        "Junie", 260, "installJunieHooks:", "uninstallJunieHooks:"
+        "Junie", 366, "installJunieHooks:", "uninstallJunieHooks:"
     )
 
-    add_separator(agents_tab, section_x, 246, tab_width - 48)
-    add_label(agents_tab, "Session Opening", section_x, 220, 240, 24)
-    add_label(agents_tab, "Terminal App", primary_action_x, 220, 200, 24)
+    opencode_status = add_hook_row(
+        "OpenCode", 340, "installOpenCodePlugin:", "uninstallOpenCodePlugin:"
+    )
 
-    add_label(agents_tab, "Codex", label_x, 184, 90, 22)
+    herdr_status = add_hook_row(
+        "Herdr", 314, "installHerdrPlugin:", "uninstallHerdrPlugin:"
+    )
+
+    t3code_status = add_hook_row(
+        "T3 Code", 288, "installT3CodeMonitoring:", "uninstallT3CodeMonitoring:",
+        install_title="Enable", uninstall_title="Disable",
+    )
+
+    antigravity_status = add_hook_row(
+        "Antigravity", 262, "installAntigravityHooks:", "uninstallAntigravityHooks:"
+    )
+
+    add_separator(agents_tab, section_x, 248, tab_width - 48)
+    add_label(agents_tab, "Session Opening", section_x, 222, 240, 24)
+    add_label(agents_tab, "Terminal App", primary_action_x, 222, 200, 24)
+
+    add_label(agents_tab, "Codex", label_x, 186, 90, 22)
     codex_opener = add_provider_opener_popup(
-        agents_tab, "codex", value_x, 182, target, width=value_width
+        agents_tab, "codex", value_x, 184, target, width=value_width
     )
-    add_label(agents_tab, "Claude", label_x, 150, 90, 22)
+    add_label(agents_tab, "Claude", label_x, 158, 90, 22)
     claude_opener = add_provider_opener_popup(
-        agents_tab, "claude", value_x, 148, target, width=value_width
+        agents_tab, "claude", value_x, 156, target, width=value_width
     )
-    add_label(agents_tab, "Grok", label_x, 116, 90, 22)
+    add_label(agents_tab, "Grok", label_x, 130, 90, 22)
     grok_opener = add_provider_opener_popup(
-        agents_tab, "grok", value_x, 114, target, width=value_width
+        agents_tab, "grok", value_x, 128, target, width=value_width
+    )
+    add_label(agents_tab, "Junie", label_x, 102, 90, 22)
+    junie_opener = add_provider_opener_popup(
+        agents_tab, "junie", value_x, 100, target, width=value_width
+    )
+
+    add_label(agents_tab, "T3 Code", label_x, 74, 90, 22)
+    t3code_opener = add_provider_opener_popup(
+        agents_tab, "t3code", value_x, 72, target, width=value_width
     )
 
     terminal_popup = add_terminal_popup(
-        agents_tab, primary_action_x, 182, target, width=200
+        agents_tab, primary_action_x, 184, target, width=200
     )
     custom_terminal_path = add_label(
-        agents_tab, "", primary_action_x, 150, 200, 22
+        agents_tab, "", primary_action_x, 152, 200, 22
     )
     add_button(
         agents_tab,
         "Choose...",
         secondary_action_x,
-        114,
+        116,
         100,
         28,
         target,
         "chooseSessionTerminal:",
     )
 
-    add_separator(agents_tab, section_x, 78, tab_width - 48)
-    add_label(agents_tab, "Transcript Monitoring", section_x, 50, 240, 24)
+    add_separator(agents_tab, section_x, 66, tab_width - 48)
+    add_label(agents_tab, "Transcript Monitoring", section_x, 40, 240, 24)
     codex_transcripts = add_checkbox(
         agents_tab,
         "CLI fallback: Codex transcripts",
@@ -4335,18 +4735,21 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         edit_button.setRepresentedObject_(mode_value)
 
     add_label(behavior_tab, "Agent List", 24, 398, 240, 24)
-    add_label(behavior_tab, "Keep last 10 sessions for", 32, 356, 180, 22)
-    retention_hours = add_editable_field(behavior_tab, "", 224, 354, 58, 24)
-    add_label(behavior_tab, "hours", 292, 356, 60, 22)
-    add_label(behavior_tab, "Idle timeout", 32, 316, 120, 22)
-    idle_minutes = add_editable_field(behavior_tab, "", 224, 314, 58, 24)
-    add_label(behavior_tab, "minutes", 292, 316, 80, 22)
+    add_label(behavior_tab, "Remove sessions after", 32, 356, 162, 22)
+    session_timeout = add_editable_field(behavior_tab, "", 200, 354, 58, 24)
+    add_label(behavior_tab, "minutes without an update", 268, 356, 220, 22)
+    add_label(behavior_tab, "Applies to finished sessions and built-in agents that stop reporting.",
+              32, 323, 530, 22)
+    hide_sessions_on_exit = add_checkbox(
+        behavior_tab, "Hide sessions when the agent exits", 32, 290, 340, 24,
+        target, "setHideSessionsOnExit:",
+    )
     add_separator(behavior_tab, 24, 272, tab_width - 48)
     add_label(behavior_tab, "Sleep Prevention", 24, 238, 240, 24)
     add_label(behavior_tab, "Let Mac sleep on battery below", 32, 196, 210, 22)
     min_battery_percent = add_editable_field(behavior_tab, "", 260, 194, 58, 24)
     add_label(behavior_tab, "%", 328, 196, 24, 22)
-    for field in (retention_hours, idle_minutes, min_battery_percent):
+    for field in (session_timeout, min_battery_percent):
         field.setTarget_(target)
         field.setAction_("saveAgentListTiming:")
         field.cell().setSendsActionOnEndEditing_(True)
@@ -4415,24 +4818,38 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     add_separator(diagnostics_tab, 24, 280, tab_width - 48)
     add_label(diagnostics_tab, "Settings File", 24, 246, 240, 24)
     settings_path = add_label(diagnostics_tab, "", 32, 208, 588, 22)
+    add_separator(diagnostics_tab, 24, 190, tab_width - 48)
+    add_label(diagnostics_tab, "T3 Code", 24, 156, 240, 24)
+    t3code_diagnostics_status = add_label(diagnostics_tab, "", 32, 124, 588, 22)
+    t3code_log_directory = add_label(diagnostics_tab, "", 32, 96, 588, 22)
+    t3code_links = add_label(diagnostics_tab, "", 32, 68, 588, 22)
 
     message = add_label(content, "", 24, 12, width - 48, 22)
 
     target.settings_fields = {
         "tabs": tab_view,
+        "dark_hours": build_dark_hours_controls(dark_hours_tab, target, target_settings.dark_hours),
         "codex_hook_status": codex_status,
         "claude_hook_status": claude_status,
         "grok_hook_status": grok_status,
         "cursor_hook_status": cursor_status,
+        "antigravity_hook_status": antigravity_status,
         "junie_hook_status": junie_status,
+        "opencode_hook_status": opencode_status,
+        "herdr_hook_status": herdr_status,
+        "t3code_status": t3code_status,
+        "t3code_diagnostics_status": t3code_diagnostics_status,
+        "t3code_log_directory": t3code_log_directory,
+        "t3code_links": t3code_links,
         "debug_log_status": debug_log_status,
         "codex_session_opener": codex_opener,
         "claude_session_opener": claude_opener,
         "grok_session_opener": grok_opener,
+        "junie_session_opener": junie_opener,
+        "t3code_session_opener": t3code_opener,
         "session_terminal": terminal_popup,
         "custom_terminal_path": custom_terminal_path,
-        "recent_session_retention_hours": retention_hours,
-        "idle_timeout_minutes": idle_minutes,
+        "session_timeout_minutes": session_timeout,
         "sleep_prevention_min_battery_percent": min_battery_percent,
         "status_history_timeframe": history_timeframe,
         "status_history_status": history_status,
@@ -4451,6 +4868,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     }
     target.settings_buttons = {
         "show_menu_bar_icon": show_menu_bar_icon,
+        "hide_sessions_on_exit": hide_sessions_on_exit,
         "codex_transcripts": codex_transcripts,
         "claude_transcripts": claude_transcripts,
         "battery_power_preview": battery_power_preview,
@@ -4639,6 +5057,55 @@ def build_agent_animation_profile_editor_window(
     return window
 
 
+def build_dark_hours_controls(parent, target, schedule: DarkHours):
+    def checkbox(title, x, y, width):
+        return add_checkbox(parent, title, x, y, width, 24, target, "saveDarkHours:")
+
+    controls = {"enabled": checkbox("Enable Dark Hours", 28, 396, 220)}
+    add_label(parent, "Turn off agent and battery LEDs on SidePulse Pro and Dot. Times are local.", 32, 366, 580, 22)
+    for key, label, x in (("start", "From", 32), ("end", "Until", 252)):
+        add_label(parent, label, x, 315, 62, 24)
+        picker = NSDatePicker.alloc().initWithFrame_(((x + 60, 312), (126, 28)))
+        picker.setDatePickerStyle_(NSTextFieldAndStepperDatePickerStyle)
+        picker.setDatePickerElements_(NSHourMinuteDatePickerElementFlag)
+        # Use a fixed reference date and zone for editing wall-clock hours and minutes.
+        picker.setTimeZone_(NSTimeZone.timeZoneForSecondsFromGMT_(0))
+        picker.setTarget_(target)
+        picker.setAction_("saveDarkHours:")
+        picker.cell().setSendsActionOnEndEditing_(True)
+        parent.addSubview_(picker)
+        controls[key] = picker
+
+    add_label(parent, "Start days", 32, 266, 140, 24)
+    controls["weekdays"] = [
+        checkbox(day, 32 + index * 78, 237, 74)
+        for index, day in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"))
+    ]
+    add_label(parent, "Overnight schedules continue into the next day. Matching times span 24 hours.",
+              32, 205, 570, 24)
+    add_separator(parent, 24, 180, 580)
+    add_label(parent, "Allow these alerts during Dark Hours", 32, 140, 360, 24)
+    controls["allow_waiting"] = checkbox("Waiting for input", 32, 106, 200)
+    controls["allow_error"] = checkbox("Blocked / Error", 32, 76, 200)
+    refresh_dark_hours_controls(controls, schedule)
+    return controls
+
+
+def dark_hours_picker_minute(picker) -> int:
+    return int(picker.dateValue().timeIntervalSince1970() // 60) % 1440
+
+
+def refresh_dark_hours_controls(controls, schedule: DarkHours) -> None:
+    for key in ("enabled", "allow_waiting", "allow_error"):
+        set_checkbox_state(controls[key], getattr(schedule, key))
+    for key, minute in (("start", schedule.start_minute), ("end", schedule.end_minute)):
+        picker = controls[key]
+        if dark_hours_picker_minute(picker) != minute:
+            picker.setDateValue_(NSDate.dateWithTimeIntervalSince1970_(minute * 60))
+    for index, button in enumerate(controls["weekdays"]):
+        set_checkbox_state(button, index in schedule.weekdays)
+
+
 def add_settings_tab(tab_view, identifier: str, title: str, width: int, height: int):
     item = NSTabViewItem.alloc().initWithIdentifier_(identifier)
     item.setLabel_(title)
@@ -4736,6 +5203,11 @@ def agent_animation_label(settings: AgentMonitorSettings, animation_id: str) -> 
         AGENT_ANIMATION_PURPLE_ATTENTION: "Purple Attention",
         AGENT_ANIMATION_PURPLE_COMPLETE: "Purple Complete",
         AGENT_ANIMATION_PURPLE_LID_OPEN: "Purple Lid Open",
+        AGENT_ANIMATION_NEON_IDLE: "Neon Idle",
+        AGENT_ANIMATION_NEON_ROLL: "Neon Roll",
+        AGENT_ANIMATION_NEON_ATTENTION: "Neon Attention",
+        AGENT_ANIMATION_NEON_COMPLETE: "Neon Complete",
+        AGENT_ANIMATION_NEON_LID_OPEN: "Neon Lid Open",
         AGENT_ANIMATION_NIGHT_RIDER: "Night Rider",
         AGENT_ANIMATION_LID_OPEN: "Lid Open Sweep",
         AGENT_ANIMATION_LID_CLOSED: "Lid Closed Sweep",
@@ -4912,6 +5384,10 @@ def add_history_timeframe_popup(parent, x: int, y: int, target):
 
 
 def provider_open_actions(provider: str) -> tuple[str, ...]:
+    if provider == "t3code":
+        return (SESSION_OPEN_T3, SESSION_OPEN_TERMINAL, SESSION_OPEN_APP)
+    if provider == "junie":
+        return ("automatic", SESSION_OPEN_TERMINAL, SESSION_OPEN_JETBRAINS)
     if provider == "claude":
         return (SESSION_OPEN_VSCODE, SESSION_OPEN_APP, SESSION_OPEN_TERMINAL)
     if provider == "codex":
@@ -4920,18 +5396,22 @@ def provider_open_actions(provider: str) -> tuple[str, ...]:
 
 
 def default_provider_open_action(provider: str) -> str:
-    if provider == "claude":
-        return SESSION_OPEN_VSCODE
-    if provider == "codex":
-        return SESSION_OPEN_APP
-    return SESSION_OPEN_TERMINAL
+    return provider_open_actions(provider)[0]
 
 
 def provider_open_action_label(provider: str, action: str, settings=None) -> str:
+    if action == "automatic":
+        return "Automatic"
+    if action == SESSION_OPEN_T3:
+        return "Open in T3 Code"
+    if provider == "t3code" and action == SESSION_OPEN_APP:
+        return "Open Provider App"
     if action == SESSION_OPEN_VSCODE:
         return "VS Code"
     if action == SESSION_OPEN_TERMINAL:
         return "Resume in Terminal"
+    if action == SESSION_OPEN_JETBRAINS:
+        return "JetBrains IDE"
     return {"codex": "Codex", "claude": "Claude"}.get(provider, "App")
 
 
@@ -5205,6 +5685,18 @@ def program_for_lid_animation(
 
 
 def hook_status_text(config: ProviderConfig) -> str:
+    if config.provider == "herdr":
+        if config.hooks_enabled:
+            return "Plugin installed"
+        if config.exists:
+            return "Plugin disabled"
+        return "Plugin not installed" if herdr_executable_path() else "Herdr not found"
+    if config.provider == "opencode":
+        if config.hooks_enabled:
+            return "Plugin installed"
+        return "Existing plugin is unmanaged" if config.exists else "Plugin not installed"
+    if config.provider == "antigravity" and config.hook_events and not config.hooks_enabled:
+        return "Disabled in Antigravity"
     if not config.exists:
         return "Not installed — config created on install"
     if config.hook_events:
@@ -5347,11 +5839,16 @@ def build_session_menu_item(
 ) -> NSMenuItem:
     item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         native_session_menu_title(status, disambiguate=disambiguate_title),
-        "openSessionPrimary:",
+        None if status.is_remote_herdr else "openSessionPrimary:",
         "",
     )
     item.setTarget_(target)
     item.setRepresentedObject_(status)
+    if status.mode == AgentMode.WAITING_FOR_INPUT and status.message:
+        title, _ = session_title_parts(status)
+        item.setToolTip_(f"{title}\n{status.message}")
+    elif status.is_remote_herdr:
+        item.setToolTip_("Open this session in Herdr.")
     image = session_row_icon_for_status(status)
     if image is not None:
         item.setImage_(image)
@@ -5360,9 +5857,13 @@ def build_session_menu_item(
 
 def native_session_menu_title(status: AgentStatus, *, disambiguate: bool = False) -> str:
     title, project = session_title_parts(status)
+    if status.mode == AgentMode.WAITING_FOR_INPUT and status.message:
+        title = truncate_text(" ".join(status.message.split()), 120)
     if disambiguate and status.session_id:
         title = f"{title} ({status.session_id[:8]})"
     parts = [title]
+    if status.is_remote_herdr:
+        parts.insert(0, status.origin.removeprefix(REMOTE_HERDR_ORIGIN))
     if project:
         parts.append(project)
     return "  ".join(parts)
@@ -5379,19 +5880,33 @@ def build_session_options_menu(
     menu.addItem_(NSMenuItem.separatorItem())
 
     if getattr(target, "settings", None) is not None:
-        selected = target.settings.session_open_action(status.provider, status.origin)
+        selected = target.settings.session_open_action(status.provider, session_open_origin(status))
     else:
         selected = None
-    selected = selected or default_session_open_action(status)
-    for action in available_session_open_actions(status):
+    open_targets = available_session_open_targets(status)
+    if selected not in open_targets:
+        selected = next(
+            (action for action in preferred_session_open_actions(status) if action in open_targets),
+            None,
+        )
+    for action, open_target in open_targets.items():
         add_session_open_action_item(
             menu,
-            session_open_action_title(status, action, getattr(target, "settings", None)),
+            session_open_action_title(
+                status, action, getattr(target, "settings", None), open_target
+            ),
             status,
             action,
             target,
             selected=action == selected,
         )
+    if status.provider == "antigravity" and status.origin == "Antigravity App" and status.session_id:
+        item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "Review Chat Access…", "reviewAntigravityAccess:", "",
+        )
+        item.setRepresentedObject_(status)
+        item.setTarget_(target)
+        menu.addItem_(item)
     if status.session_link:
         item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Copy mobile session link", "copySessionLink:", "")
         item.setTarget_(target)
@@ -5421,10 +5936,12 @@ def add_session_open_action_item(
     menu.addItem_(item)
 
 
-def session_open_action_title(status: AgentStatus, action: str, settings=None) -> str:
+def session_open_action_title(
+    status: AgentStatus, action: str, settings=None, open_target: SessionOpenTarget | None = None
+) -> str:
     if action == SESSION_OPEN_TERMINAL:
         return resume_terminal_label(settings)
-    return session_open_action_label(status, action)
+    return session_open_action_label(status, action, open_target)
 
 
 def session_row_icon_for_status(
@@ -5546,7 +6063,9 @@ def host_icon_for_origin(origin: str | None):
     if normalized in _origin_icon_cache:
         return _origin_icon_cache[normalized]
     image = None
-    if "vs code" in normalized or "vscode" in normalized or "visual studio code" in normalized:
+    if is_t3_origin(origin):
+        image = provider_app_icon("T3 Code") or image_for_symbol("macwindow", "T3 Code")
+    elif "vs code" in normalized or "vscode" in normalized or "visual studio code" in normalized:
         image = first_app_icon(
             (
                 "/Applications/Visual Studio Code.app",
@@ -5793,27 +6312,35 @@ def recent_statuses(
     snapshot,
     settings=None,
     *,
-    limit: int = STATUS_BAR_SESSION_HISTORY_LIMIT,
+    limit: int = RECENT_SESSION_LIMIT,
+    remote_herdr: bool = False,
 ) -> list[AgentStatus]:
-    statuses = coalesced_menu_statuses(menu_statuses(snapshot, settings))
+    statuses = coalesced_menu_statuses(
+        row for row in menu_statuses(snapshot, settings) if row.is_remote_herdr == remote_herdr
+    )
     statuses.sort(key=lambda status: (status.priority, -status.updated_at.timestamp()))
     return statuses[:limit]
 
 
 def menu_statuses(snapshot, settings=None) -> tuple[AgentStatus, ...]:
-    statuses = list(snapshot.statuses)
     now = snapshot.collected_at
     retention_seconds = (
-        settings.recent_session_retention_seconds
+        settings.session_timeout_seconds
         if settings is not None
-        else DEFAULT_RECENT_SESSION_RETENTION_SECONDS
+        else DEFAULT_SESSION_TIMEOUT_SECONDS
     )
+    statuses = [
+        status for status in snapshot.statuses
+        if status.mode != AgentMode.COMPLETED or status.age_seconds(now) <= retention_seconds
+    ]
     statuses.extend(
         status
         for status in getattr(snapshot, "stale_statuses", ())
         if status.mode == AgentMode.COMPLETED
         and status.age_seconds(now) <= retention_seconds
     )
+    if settings is not None and settings.hide_sessions_on_exit:
+        statuses = [status for status in statuses if status.event_name not in {"SessionEnd", SESSION_CLOSED_EVENT}]
     return tuple(statuses)
 
 
@@ -5851,6 +6378,8 @@ def coalesce_statuses_by_key(statuses, key_fn) -> list[AgentStatus]:
 
 
 def menu_session_coalesce_key(status: AgentStatus) -> tuple[str, ...] | None:
+    if status.is_remote_herdr and status.session_link:
+        return ("remote_herdr", status.session_link)
     if not status.session_id:
         return None
     return ("session", status.provider.lower(), status.session_id)
@@ -5902,7 +6431,7 @@ def session_title_parts(status: AgentStatus) -> tuple[str, str | None]:
     title = strip_session_short_id(status.display_name, status.session_id)
     if project and title.startswith(f"{project}: "):
         title = title[len(project) + 2 :]
-    elif ": " in title:
+    elif ": " in title and not (status.t3_link or is_t3_origin(status.origin)):
         maybe_project, maybe_title = title.split(": ", 1)
         if not project:
             project = maybe_project
@@ -5933,6 +6462,12 @@ def strip_session_short_id(display_name: str, session_id: str | None) -> str:
 def project_name_from_cwd(cwd: str | None) -> str | None:
     if not cwd:
         return None
+    # Reuse directory probes across menu refreshes, but notice new or moved repositories.
+    return _cached_project_name(cwd, int(time.monotonic() // 60))
+
+
+@lru_cache(maxsize=512)
+def _cached_project_name(cwd: str, time_bucket: int) -> str:
     path = Path(cwd)
     for candidate in (path, *path.parents):
         if (candidate / ".git").exists():
@@ -6126,13 +6661,56 @@ def terminal_app_from_custom_path(path: str) -> str:
     return TERMINAL_APP_CUSTOM
 
 
-def focus_macos_terminal_session(terms: tuple[str, ...]) -> bool:
-    condition = applescript_contains_any(("tabTitle", "tabText"), terms)
-    script = "\n".join(
-        [
-            'tell application "Terminal"',
-            "  repeat with windowRef in windows",
-            "    repeat with tabRef in tabs of windowRef",
+def focus_agent_terminal(
+    terminal: AgentTerminal, *, provider: str, session_id: str | None = None
+) -> bool:
+    if terminal.app == TERMINAL_APP_TERMINAL:
+        return focus_macos_terminal_session(tty=terminal.tty)
+    if terminal.app == TERMINAL_APP_ITERM:
+        return focus_iterm_session(tty=terminal.tty)
+    if terminal.app == TERMINAL_APP_GHOSTTY:
+        app = ghostty_application()
+        if app is None or not sb_bool(app, "isRunning"):
+            return False
+        if sb_text(app, "version").split(".")[:2] == ["1", "3"]:
+            if provider == "claude":
+                return focus_matching_ghostty_terminal(
+                    app, (), include_working_directory=False, require_unique=True,
+                    match_terminal=lambda pane: claude_ghostty_pane_matches(pane, terminal),
+                )
+            session = junie_session_info(session_id)
+            return bool(
+                session and session.task_name
+                and focus_matching_ghostty_terminal(
+                    app, (), include_working_directory=False, require_unique=True,
+                    match_terminal=lambda pane: sb_text(pane, "name") == session.task_name,
+                )
+            )
+        tty = terminal.tty.removeprefix("/dev/")
+        return focus_matching_ghostty_terminal(
+            app, (), include_working_directory=False, require_unique=True,
+            match_terminal=lambda pane: sb_text(pane, "tty").removeprefix("/dev/") == tty,
+        )
+    return False
+
+
+def claude_ghostty_pane_matches(pane, terminal: AgentTerminal) -> bool:
+    if not terminal.cwd or sb_text(pane, "workingDirectory") != terminal.cwd:
+        return False
+    name = normalize_match_text(sb_text(pane, "name"))
+    return bool(name and (
+        name == normalize_match_text(terminal.title)
+        or re.search(r"^claude(?:\s|$)|\bclaude code\b", name)
+    ))
+
+
+def focus_macos_terminal_session(terms: tuple[str, ...] = (), *, tty: str | None = None) -> bool:
+    match_lines = []
+    if tty:
+        condition = f"tty of tabRef is {applescript_quote(tty)}"
+    else:
+        condition = applescript_contains_any(("tabTitle", "tabText"), terms)
+        match_lines = [
             '      set tabTitle to ""',
             '      set tabText to ""',
             "      try",
@@ -6141,8 +6719,16 @@ def focus_macos_terminal_session(terms: tuple[str, ...]) -> bool:
             "      try",
             "        set tabText to contents of tabRef",
             "      end try",
+        ]
+    script = "\n".join(
+        [
+            'tell application "Terminal"',
+            "  repeat with windowRef in windows",
+            "    repeat with tabRef in tabs of windowRef",
+            *match_lines,
             f"      if {condition} then",
             "        set selected tab of windowRef to tabRef",
+            "        set miniaturized of windowRef to false",
             "        set index of windowRef to 1",
             "        activate",
             '        return "1"',
@@ -6156,14 +6742,13 @@ def focus_macos_terminal_session(terms: tuple[str, ...]) -> bool:
     return run_osascript_bool(script)
 
 
-def focus_iterm_session(terms: tuple[str, ...]) -> bool:
-    condition = applescript_contains_any(("sessionName", "sessionText"), terms)
-    script = "\n".join(
-        [
-            'tell application "iTerm"',
-            "  repeat with windowRef in windows",
-            "    repeat with tabRef in tabs of windowRef",
-            "      repeat with sessionRef in sessions of tabRef",
+def focus_iterm_session(terms: tuple[str, ...] = (), *, tty: str | None = None) -> bool:
+    match_lines = []
+    if tty:
+        condition = f"tty of sessionRef is {applescript_quote(tty)}"
+    else:
+        condition = applescript_contains_any(("sessionName", "sessionText"), terms)
+        match_lines = [
             '        set sessionName to ""',
             '        set sessionText to ""',
             "        try",
@@ -6172,9 +6757,18 @@ def focus_iterm_session(terms: tuple[str, ...]) -> bool:
             "        try",
             "          set sessionText to contents of sessionRef",
             "        end try",
+        ]
+    script = "\n".join(
+        [
+            'tell application "iTerm"',
+            "  repeat with windowRef in windows",
+            "    repeat with tabRef in tabs of windowRef",
+            "      repeat with sessionRef in sessions of tabRef",
+            *match_lines,
             f"        if {condition} then",
-            "          tell windowRef to select tabRef",
+            "          select tabRef",
             "          select sessionRef",
+            "          set miniaturized of windowRef to false",
             "          set index of windowRef to 1",
             "          activate",
             '          return "1"',
@@ -6237,9 +6831,10 @@ def focus_matching_ghostty_terminal(
     *,
     include_working_directory: bool,
     require_unique: bool = False,
+    match_terminal: Callable[[object], bool] | None = None,
 ) -> bool:
     normalized_terms = tuple(normalize_match_text(term) for term in terms if term)
-    if not normalized_terms:
+    if not normalized_terms and match_terminal is None:
         return False
     matches: list[tuple[object, object, object]] = []
     for window in sb_elements(sb_call(app, "windows")):
@@ -6247,10 +6842,14 @@ def focus_matching_ghostty_terminal(
         for tab in sb_elements(sb_call(window, "tabs")):
             tab_name = sb_text(tab, "name")
             for terminal in sb_elements(sb_call(tab, "terminals")):
-                values = [window_name, tab_name, sb_text(terminal, "name")]
-                if include_working_directory:
-                    values.append(sb_text(terminal, "workingDirectory"))
-                if values_match_terms(values, normalized_terms):
+                if match_terminal is not None:
+                    matched = match_terminal(terminal)
+                else:
+                    values = [window_name, tab_name, sb_text(terminal, "name")]
+                    if include_working_directory:
+                        values.append(sb_text(terminal, "workingDirectory"))
+                    matched = values_match_terms(values, normalized_terms)
+                if matched:
                     matches.append((window, tab, terminal))
     if require_unique and len(matches) != 1:
         return False

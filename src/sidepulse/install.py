@@ -9,15 +9,26 @@ import shlex
 import subprocess
 import sys
 import threading
+from tempfile import NamedTemporaryFile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import tomlkit
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
 from .hook_commands import observer_script, WINDOWS_MARKER
 
 from .providers import (
+    ANTIGRAVITY_EVENTS,
+    antigravity_config_path,
+    is_antigravity_handler,
     CLAUDE_EVENTS,
     CODEX_EVENTS,
     CURSOR_EVENTS,
@@ -27,30 +38,35 @@ from .providers import (
     default_cursor_hook_config_path,
     default_grok_hook_config_path,
     default_junie_hook_config_path,
+    default_opencode_plugin_path,
     detect_log_path,
+    opencode_plugin_is_managed,
 )
 
 MANAGED_START = "# >>> agent-monitor hooks >>>"
 MANAGED_END = "# <<< agent-monitor hooks <<<"
+MANAGED_DESCRIPTION = "# Provider-neutral status collection. Do not edit inside this block."
 
 
 @dataclass(frozen=True)
 class InstallResult:
     provider: str
     config_path: Path
-    log_path: Path
+    log_path: Path | None
     changed: bool
     backup_path: Path | None = None
     dry_run: bool = False
+    note: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "provider": self.provider,
             "config_path": str(self.config_path),
-            "log_path": str(self.log_path),
+            "log_path": str(self.log_path) if self.log_path else None,
             "changed": self.changed,
             "backup_path": str(self.backup_path) if self.backup_path else None,
             "dry_run": self.dry_run,
+            **({"note": self.note} if self.note else {}),
         }
 
 
@@ -64,11 +80,25 @@ def install_codex_hooks(
     target_log = (log_path or detect_log_path("codex")).expanduser()
     original = config.read_text() if config.exists() else ""
 
-    text = strip_managed_block(original)
-    text = remove_codex_hook_blocks_for_log(text, target_log)
-    text = ensure_codex_hooks_feature(text)
-    block = codex_hook_block(target_log, python_executable)
-    new_text = _ensure_trailing_newline(text) + "\n" + block
+    try:
+        source = original
+        try:
+            existing = tomllib.loads(source)
+        except tomllib.TOMLDecodeError:
+            source = repair_legacy_codex_trust_suffix(original, config)
+            existing = tomllib.loads(source)
+
+        text = strip_managed_block(source)
+        text = remove_codex_hook_blocks_for_log(text, target_log)
+        text = ensure_codex_hooks_feature(text)
+        block = codex_hook_block(target_log, python_executable)
+        new_text = _ensure_trailing_newline(text) + "\n" + block
+        updated = tomllib.loads(new_text)
+        markers_present = {MANAGED_START, MANAGED_END}.issubset(source.splitlines())
+        if markers_present and updated == existing:
+            new_text = source
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Cannot update Codex config {config}: {exc}") from exc
     changed = new_text != original
 
     backup = None
@@ -84,6 +114,7 @@ def install_codex_hooks(
                 current_text = config.read_text() if config.exists() else ""
                 trusted_text = update_codex_trusted_hashes(current_text, trusted_hashes)
                 if trusted_text != current_text:
+                    tomllib.loads(trusted_text)
                     if backup is None:
                         backup = backup_file(config)
                     config.write_text(trusted_text)
@@ -172,6 +203,64 @@ def install_grok_hooks(
         target_log.touch(exist_ok=True)
 
     return InstallResult("grok", config, target_log, changed, backup, dry_run)
+
+
+def configure_antigravity_hooks(
+    log_path: Path | None = None,
+    config_path: Path | None = None,
+    dry_run: bool = False,
+    *,
+    uninstall: bool = False,
+) -> InstallResult:
+    config = config_path or antigravity_config_path()
+    target_log = (log_path or detect_log_path("antigravity")).expanduser()
+    data = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+    if not isinstance(data, dict) or not isinstance(data.get("sidepulse", {}), dict):
+        raise ValueError(f"Expected named Antigravity hook groups in {config}")
+    original = json.dumps(data)
+    group = data.get("sidepulse", {})
+    removed = False
+    for event in ANTIGRAVITY_EVENTS:
+        entries = group.get(event, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"Expected a list of {event} handlers in {config}")
+        tool_event = event in {"PreToolUse", "PostToolUse"}
+        kept = []
+        for entry in entries:
+            if tool_event and isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                handlers = [h for h in entry["hooks"] if not is_antigravity_handler(h)]
+                if handlers != entry["hooks"]:
+                    removed = True
+                    if handlers:
+                        kept.append({**entry, "hooks": handlers})
+                    continue
+            elif is_antigravity_handler(entry):
+                removed = True
+                continue
+            kept.append(entry)
+        if not uninstall:
+            command = hook_command("antigravity", target_log, event=event)
+            handler = {"type": "command", "command": command}
+            kept.append({"matcher": "*", "hooks": [handler]} if tool_event else handler)
+        if kept:
+            group[event] = kept
+        elif entries:
+            group.pop(event)
+    if not uninstall:
+        data["sidepulse"] = group
+    elif removed and not (group.keys() - {"enabled"}):
+        del data["sidepulse"]
+    changed = json.dumps(data) != original
+    backup = None
+    if not dry_run:
+        if not uninstall:
+            target_log.parent.mkdir(parents=True, exist_ok=True)
+            target_log.touch(exist_ok=True)
+        if changed:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            backup = backup_file(config)
+            config.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return InstallResult("antigravity", config, target_log, changed, backup, dry_run)
 
 
 def install_junie_hooks(
@@ -346,6 +435,73 @@ def uninstall_junie_hooks(
     return InstallResult("junie", config, target_log, changed, backup, dry_run)
 
 
+def configure_t3code_monitoring(enabled: bool, *, dry_run: bool = False) -> InstallResult:
+    from .settings import default_settings_path, load_settings, save_settings
+
+    config = default_settings_path()
+    settings = load_settings(config)
+    changed = settings.t3code_enabled != enabled
+    if changed and not dry_run:
+        save_settings(settings.with_t3code_monitoring(enabled), config)
+    action = "enable" if enabled else "disable"
+    note = f"would {action}" if dry_run and changed else f"{action}d"
+    return InstallResult("t3code", config, None, changed, dry_run=dry_run, note=note)
+
+
+def opencode_plugin_source() -> str:
+    from importlib.resources import files
+
+    return files("sidepulse.resources").joinpath("opencode", "sidepulse.ts").read_text(encoding="utf-8")
+
+
+def install_opencode_plugin(
+    plugin_path: Path | None = None,
+    dry_run: bool = False,
+) -> InstallResult:
+    """OpenCode has no command hooks; a plugin reports through `sidepulse report`."""
+    target = plugin_path or default_opencode_plugin_path()
+    source = opencode_plugin_source()
+    legacy = target.with_suffix(".js")
+    if (target.exists() or target.is_symlink()) and not opencode_plugin_is_managed(target):
+        return InstallResult("opencode", target, None, False, dry_run=dry_run,
+                             note="skipped because an unmanaged sidepulse.ts already exists")
+    if legacy.exists() or legacy.is_symlink():
+        return InstallResult("opencode", legacy, None, False, dry_run=dry_run,
+                             note="skipped because sidepulse.js already exists")
+    try:
+        changed = target.read_text(encoding="utf-8") != source
+    except (OSError, UnicodeDecodeError):
+        changed = True
+    if changed and not dry_run:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=target.parent,
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as staging:
+            temporary = Path(staging.name)
+            try:
+                staging.write(source)
+                staging.close()
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return InstallResult("opencode", target, None, changed, None, dry_run)
+
+
+def uninstall_opencode_plugin(
+    plugin_path: Path | None = None,
+    dry_run: bool = False,
+) -> InstallResult:
+    target = plugin_path or default_opencode_plugin_path()
+    changed = target.exists() and opencode_plugin_is_managed(target)
+    if changed and not dry_run:
+        target.unlink(missing_ok=True)
+    note = None
+    if not changed and (target.exists() or target.is_symlink()):
+        note = "skipped because sidepulse.ts is unmanaged"
+    return InstallResult("opencode", target, None, changed, dry_run=dry_run, note=note)
+
+
 def install_cursor_hooks(
     log_path: Path | None = None,
     config_path: Path | None = None,
@@ -434,38 +590,7 @@ def cursor_hook_command(
     log_path: Path,
     python_executable: str | None = None,
 ) -> str:
-    executable = python_executable or sys.executable or "python3"
-    if os.name == 'nt':
-        return windows_hook_command(executable, 'cursor', log_path, event=event_name,
-                                    frozen=getattr(sys, 'frozen', False) and python_executable is None)
-    if getattr(sys, "frozen", False) and python_executable is None:
-        command = " ".join(
-            [
-                shlex.quote(executable),
-                "hook-log",
-                "--provider",
-                "cursor",
-                "--event",
-                shlex.quote(event_name),
-                "--log",
-                shlex.quote(str(log_path.expanduser())),
-            ]
-        )
-        return fail_open_command(command)
-    entry_point = Path(__file__).with_name("hook_entry.py")
-    command = " ".join(
-        [
-            shlex.quote(executable),
-            shlex.quote(str(entry_point)),
-            "--provider",
-            "cursor",
-            "--event",
-            shlex.quote(event_name),
-            "--log",
-            shlex.quote(str(log_path.expanduser())),
-        ]
-    )
-    return fail_open_command(command)
+    return hook_command("cursor", log_path, python_executable, event=event_name)
 
 
 def remove_cursor_hook_entries(entries: list[Any]) -> list[Any]:
@@ -488,35 +613,19 @@ def hook_command(
     provider: str,
     log_path: Path,
     python_executable: str | None = None,
+    *,
+    event: str | None = None,
 ) -> str:
     executable = python_executable or sys.executable or "python3"
-    if os.name == 'nt':
-        return windows_hook_command(executable, provider, log_path,
-                                    frozen=getattr(sys, 'frozen', False) and python_executable is None)
-    if getattr(sys, "frozen", False) and python_executable is None:
-        command = " ".join(
-            [
-                shlex.quote(executable),
-                "hook-log",
-                "--provider",
-                shlex.quote(provider),
-                "--log",
-                shlex.quote(str(log_path.expanduser())),
-            ]
-        )
-        return fail_open_command(command)
-    entry_point = Path(__file__).with_name("hook_entry.py")
-    command = " ".join(
-        [
-            shlex.quote(executable),
-            shlex.quote(str(entry_point)),
-            "--provider",
-            shlex.quote(provider),
-            "--log",
-            shlex.quote(str(log_path.expanduser())),
-        ]
-    )
-    return fail_open_command(command)
+    frozen = getattr(sys, "frozen", False) and python_executable is None
+    if os.name == "nt":
+        return windows_hook_command(executable, provider, log_path, event=event, frozen=frozen)
+    entry = "hook-log" if frozen else str(Path(__file__).with_name("hook_entry.py"))
+    args = [executable, entry, "--provider", provider]
+    if event:
+        args.extend(["--event", event])
+    args.extend(["--log", str(log_path.expanduser())])
+    return fail_open_command(shlex.join(args))
 
 
 def fail_open_command(command: str) -> str:
@@ -663,10 +772,7 @@ def codex_hook_block(
     python_executable: str | None = None,
 ) -> str:
     command = hook_command("codex", log_path, python_executable)
-    lines = [
-        MANAGED_START,
-        "# Provider-neutral status collection. Do not edit inside this block.",
-    ]
+    lines = [MANAGED_START, MANAGED_DESCRIPTION]
     for event_name in CODEX_EVENTS:
         lines.extend(
             [
@@ -822,60 +928,55 @@ def codex_cli_path() -> Path | None:
     return None
 
 
+def repair_legacy_codex_trust_suffix(text: str, config: Path) -> str:
+    # Older installers appended two-line trust tables after the end
+    # marker. Keep the pre-install trust record until Codex supplies its hash.
+    prefix, marker, suffix = text.rpartition("\n" + MANAGED_END + "\n")
+    if not marker or MANAGED_START not in prefix.splitlines():
+        return text
+    legacy_entry = re.compile(
+        r'\n\[hooks\.state\.(?P<key>"(?:[^"\\\n]|\\["\\])*")\]\n'
+        r"""trusted_hash = (?P<quote>["'])sha256:[0-9a-f]{64}(?P=quote)(?:\n|$)"""
+    )
+    if not suffix.strip() or legacy_entry.sub("", suffix).strip():
+        return text
+
+    hooks = tomllib.loads(prefix).get("hooks")
+    if not isinstance(hooks, dict) or not isinstance(hooks.get("state"), dict):
+        return text
+    state = hooks["state"]
+
+    def keep_distinct(entry: re.Match[str]) -> str:
+        key = json.loads(entry["key"])
+        previous = state.get(key)
+        if key.startswith(f"{config}:") and isinstance(previous, dict) and "trusted_hash" in previous:
+            return ""
+        return entry[0]
+
+    return prefix + marker + legacy_entry.sub(keep_distinct, suffix)
+
+
 def update_codex_trusted_hashes(text: str, trusted_hashes: dict[str, str]) -> str:
     if not trusted_hashes:
         return text
 
-    result = _ensure_hooks_state_table(text)
+    document = tomlkit.parse(text)
+    hooks = document.setdefault("hooks", tomlkit.table())
+    state = hooks.setdefault("state", tomlkit.table())
+    changed = False
     for key, trusted_hash in trusted_hashes.items():
-        result = _set_codex_trusted_hash(result, key, trusted_hash)
-    return result
-
-
-def _ensure_hooks_state_table(text: str) -> str:
-    if re.search(r"^\s*\[hooks\.state\]\s*$", text, re.MULTILINE):
-        return text
-    return _ensure_trailing_newline(text) + "\n[hooks.state]\n"
-
-
-def _set_codex_trusted_hash(text: str, key: str, trusted_hash: str) -> str:
-    header = f'[hooks.state."{toml_basic_string_escape(key)}"]'
-    lines = text.splitlines(keepends=True)
-    header_index = None
-    for index, line in enumerate(lines):
-        if line.strip() == header:
-            header_index = index
-            break
-
-    if header_index is None:
-        block = f'\n{header}\ntrusted_hash = "{toml_basic_string_escape(trusted_hash)}"\n'
-        return _ensure_trailing_newline(text) + block
-
-    end = len(lines)
-    for index in range(header_index + 1, len(lines)):
-        if re.match(r"\s*\[.*\]\s*$", lines[index]):
-            end = index
-            break
-
-    trusted_line = f'trusted_hash = "{toml_basic_string_escape(trusted_hash)}"\n'
-    for index in range(header_index + 1, end):
-        if re.match(r"\s*trusted_hash\s*=", lines[index]):
-            lines[index] = trusted_line
-            return "".join(lines)
-
-    lines.insert(header_index + 1, trusted_line)
-    return "".join(lines)
-
-
-def toml_basic_string_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+        entry = state.setdefault(key, tomlkit.table())
+        if entry.get("trusted_hash") != trusted_hash:
+            entry["trusted_hash"] = trusted_hash
+            changed = True
+    return tomlkit.dumps(document) if changed else text
 
 
 def strip_managed_block(text: str) -> str:
     # Codex may append its own tables between these comments when it rewrites
     # config.toml.  Remove only the comments; hook tables are removed below.
     return "\n".join(
-        line for line in text.splitlines() if line.strip() not in {MANAGED_START, MANAGED_END}
+        line for line in text.splitlines() if line.strip() not in {MANAGED_START, MANAGED_DESCRIPTION, MANAGED_END}
     ) + ("\n" if text.endswith("\n") else "")
 
 
@@ -886,12 +987,12 @@ def remove_codex_hook_blocks_for_log(text: str, log_path: Path) -> str:
     index = 0
 
     while index < len(lines):
-        event_match = re.match(r"\s*\[\[hooks\.([A-Za-z0-9_]+)\]\]\s*$", lines[index])
+        event_match = re.match(r"\s*\[\[hooks\.([A-Za-z0-9_]+)\]\]\s*(?:#.*)?$", lines[index])
         if event_match and event_match.group(1) in CODEX_EVENTS:
             event_name = event_match.group(1)
             end = index + 1
-            nested = re.compile(rf"\s*\[\[hooks\.{re.escape(event_name)}\.hooks\]\]\s*$")
-            table = re.compile(r"\s*\[.*\]\s*$")
+            nested = re.compile(rf"\s*\[\[hooks\.{re.escape(event_name)}\.hooks\]\]\s*(?:#.*)?$")
+            table = re.compile(r"\s*\[.*\]\s*(?:#.*)?$")
             while end < len(lines):
                 if table.match(lines[end]) and not nested.match(lines[end]):
                     break
