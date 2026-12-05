@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import asdict, dataclass, field, replace
@@ -193,6 +194,18 @@ DEFAULT_LID_CLOSED_ANIMATION_SECONDS = 1.3
 DEFAULT_LID_OPEN_ANIMATION_SECONDS = 1.0
 DEFAULT_SESSION_TIMEOUT_SECONDS = 60 * 60
 DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT = 20.0
+DEFAULT_SLEEP_PREVENTION_GRACE_SECONDS = 300.0
+DEFAULT_EXTERNAL_HOLD_POLL_SECONDS = 5.0
+EXTERNAL_HOLD_MATCH_COMMAND = "command"
+EXTERNAL_HOLD_MATCH_NAME = "name"
+EXTERNAL_HOLD_MATCH_REGEX = "regex"
+EXTERNAL_HOLD_MATCH_PID = "pid"
+EXTERNAL_HOLD_MATCH_CHOICES = (
+    EXTERNAL_HOLD_MATCH_COMMAND,
+    EXTERNAL_HOLD_MATCH_NAME,
+    EXTERNAL_HOLD_MATCH_REGEX,
+    EXTERNAL_HOLD_MATCH_PID,
+)
 HISTORY_TIMEFRAME_1H_SECONDS = 60 * 60
 HISTORY_TIMEFRAME_6H_SECONDS = 6 * 60 * 60
 HISTORY_TIMEFRAME_12H_SECONDS = 12 * 60 * 60
@@ -372,6 +385,156 @@ class DarkHours:
 
 
 @dataclass(frozen=True)
+class ProcessHoldSource:
+    """Process match rule that keeps the host awake while matching processes run."""
+
+    pattern: str
+    match: str = EXTERNAL_HOLD_MATCH_COMMAND
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "enabled": self.enabled,
+            "match": self.match,
+            "pattern": self.pattern,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "ProcessHoldSource | None":
+        if not isinstance(data, dict):
+            return None
+        raw_match = data.get("match")
+        match = (
+            raw_match
+            if isinstance(raw_match, str) and raw_match in EXTERNAL_HOLD_MATCH_CHOICES
+            else EXTERNAL_HOLD_MATCH_COMMAND
+        )
+        raw_pattern = data.get("pattern")
+        if (
+            match == EXTERNAL_HOLD_MATCH_PID
+            and isinstance(raw_pattern, int)
+            and not isinstance(raw_pattern, bool)
+            and raw_pattern > 0
+        ):
+            pattern = str(raw_pattern)
+        elif isinstance(raw_pattern, str):
+            pattern = raw_pattern.strip()
+        else:
+            return None
+        if not pattern:
+            return None
+        return cls(
+            pattern=pattern,
+            match=match,
+            enabled=_bool_setting(data.get("enabled"), True),
+        )
+
+
+@dataclass(frozen=True)
+class FileHoldSource:
+    """File rule that keeps the host awake while present and unexpired."""
+
+    path: str
+    max_age_seconds: float | None = None
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "enabled": self.enabled,
+            "path": self.path,
+        }
+        if self.max_age_seconds is not None:
+            payload["max_age_seconds"] = self.max_age_seconds
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: object) -> "FileHoldSource | None":
+        if not isinstance(data, dict):
+            return None
+        raw_path = data.get("path")
+        if not isinstance(raw_path, str):
+            return None
+        path = raw_path.strip()
+        if not path:
+            return None
+        max_age: float | None = None
+        if "max_age_seconds" in data and data["max_age_seconds"] is not None:
+            raw_max_age = data["max_age_seconds"]
+            if (
+                isinstance(raw_max_age, (int, float))
+                and not isinstance(raw_max_age, bool)
+                and math.isfinite(float(raw_max_age))
+                and float(raw_max_age) > 0
+            ):
+                max_age = float(raw_max_age)
+            else:
+                return None
+        return cls(
+            path=path,
+            max_age_seconds=max_age,
+            enabled=_bool_setting(data.get("enabled"), True),
+        )
+
+
+@dataclass(frozen=True)
+class ExternalHoldSettings:
+    """User-configured external process and file watch sources for Keep Awake."""
+
+    processes: tuple[ProcessHoldSource, ...] = ()
+    files: tuple[FileHoldSource, ...] = ()
+    poll_interval_seconds: float = DEFAULT_EXTERNAL_HOLD_POLL_SECONDS
+
+    @property
+    def enabled_processes(self) -> tuple[ProcessHoldSource, ...]:
+        return tuple(
+            source for source in self.processes if source.enabled and source.pattern.strip()
+        )
+
+    @property
+    def enabled_files(self) -> tuple[FileHoldSource, ...]:
+        return tuple(
+            source for source in self.files if source.enabled and source.path.strip()
+        )
+
+    @property
+    def has_enabled_sources(self) -> bool:
+        return bool(self.enabled_processes or self.enabled_files)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "files": [source.to_dict() for source in self.files],
+            "poll_interval_seconds": self.poll_interval_seconds,
+            "processes": [source.to_dict() for source in self.processes],
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "ExternalHoldSettings":
+        if not isinstance(data, dict):
+            return cls()
+        raw_processes = data.get("processes")
+        processes: list[ProcessHoldSource] = []
+        if isinstance(raw_processes, (list, tuple)):
+            for entry in raw_processes:
+                parsed = ProcessHoldSource.from_dict(entry)
+                if parsed is not None:
+                    processes.append(parsed)
+        raw_files = data.get("files")
+        files: list[FileHoldSource] = []
+        if isinstance(raw_files, (list, tuple)):
+            for entry in raw_files:
+                parsed = FileHoldSource.from_dict(entry)
+                if parsed is not None:
+                    files.append(parsed)
+        return cls(
+            processes=tuple(processes),
+            files=tuple(files),
+            poll_interval_seconds=normalize_external_hold_poll_seconds(
+                data.get("poll_interval_seconds")
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class AgentMonitorSettings:
     codex_transcripts_enabled: bool = False
     claude_transcripts_enabled: bool = False
@@ -402,6 +565,10 @@ class AgentMonitorSettings:
     hide_sessions_on_exit: bool = False
     t3code_enabled: bool = False
     sleep_prevention_min_battery_percent: float = DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
+    sleep_prevention_grace_seconds: float = DEFAULT_SLEEP_PREVENTION_GRACE_SECONDS
+    sleep_prevention_external_holds: ExternalHoldSettings = field(
+        default_factory=ExternalHoldSettings
+    )
     history_timeframe_seconds: float = DEFAULT_HISTORY_TIMEFRAME_SECONDS
     setup_screen_completed: bool = False
     show_menu_bar_icon: bool = True
@@ -876,6 +1043,17 @@ class AgentMonitorSettings:
             sleep_prevention_min_battery_percent=normalize_percent_setting(percent),
         )
 
+    def with_sleep_prevention_grace_seconds(self, seconds: float) -> "AgentMonitorSettings":
+        return replace(
+            self,
+            sleep_prevention_grace_seconds=normalize_sleep_prevention_grace_seconds(seconds),
+        )
+
+    def with_sleep_prevention_external_holds(
+        self, external_holds: ExternalHoldSettings
+    ) -> "AgentMonitorSettings":
+        return replace(self, sleep_prevention_external_holds=external_holds)
+
     def with_history_timeframe(self, seconds: float) -> "AgentMonitorSettings":
         return replace(self, history_timeframe_seconds=normalize_history_timeframe(seconds))
 
@@ -913,6 +1091,8 @@ class AgentMonitorSettings:
                 "hide_sessions_on_exit": self.hide_sessions_on_exit,
             },
             "sleep_prevention": {
+                "external_holds": self.sleep_prevention_external_holds.to_dict(),
+                "grace_seconds": self.sleep_prevention_grace_seconds,
                 "min_battery_percent": self.sleep_prevention_min_battery_percent,
             },
             "history": {
@@ -1097,6 +1277,18 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
                     DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT,
                 ),
             )
+        ),
+        sleep_prevention_grace_seconds=normalize_sleep_prevention_grace_seconds(
+            sleep_prevention.get(
+                "grace_seconds",
+                data.get(
+                    "sleep_prevention_grace_seconds",
+                    DEFAULT_SLEEP_PREVENTION_GRACE_SECONDS,
+                ),
+            )
+        ),
+        sleep_prevention_external_holds=ExternalHoldSettings.from_dict(
+            sleep_prevention.get("external_holds")
         ),
         history_timeframe_seconds=normalize_history_timeframe(
             history.get(
@@ -1545,6 +1737,38 @@ def normalize_seconds_setting(value: object) -> float:
     if isinstance(value, (int, float)):
         return max(0.0, float(value))
     return 0.0
+
+
+def _bounded_float_setting(
+    value: object,
+    default: float,
+    *,
+    minimum: float,
+    maximum: float,
+) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        candidate = float(value)
+        if math.isfinite(candidate):
+            return max(minimum, min(maximum, candidate))
+    return default
+
+
+def normalize_sleep_prevention_grace_seconds(value: object) -> float:
+    return _bounded_float_setting(
+        value,
+        DEFAULT_SLEEP_PREVENTION_GRACE_SECONDS,
+        minimum=0.0,
+        maximum=3600.0,
+    )
+
+
+def normalize_external_hold_poll_seconds(value: object) -> float:
+    return _bounded_float_setting(
+        value,
+        DEFAULT_EXTERNAL_HOLD_POLL_SECONDS,
+        minimum=1.0,
+        maximum=300.0,
+    )
 
 
 def normalize_percent_setting(value: object) -> float:

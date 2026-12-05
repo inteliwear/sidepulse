@@ -1038,8 +1038,55 @@ clamshell mode and SidePulse's no-external-display fallback, is documented in
 | Choice | Behavior |
 | --- | --- |
 | Never | Do not use the closed-lid sleep override. |
-| When Agents Work | Keep the Mac awake while agents are Working / Tool Running / Progressing, plus the existing five-minute Ask / Done / Error grace period. |
+| When Agents Work | Keep the Mac awake whenever any session is Working / Tool Running / Long Task Progress (even if another session is Blocked or Waiting), any guest relay session is active (not finished), or any configured external hold is active, plus the configurable idle grace period (five minutes by default). |
 | Always | Keep the closed-lid sleep override active while the status-bar app is running. |
+
+#### Keep Awake Settings and External Holds
+
+Sleep prevention settings live under `sleep_prevention` in
+`${XDG_CONFIG_HOME:-~/.config}/sidepulse/agent-monitor/settings.json`:
+
+- `min_battery_percent` (default `20.0`, applies to both `"agents"` and
+  `"always"` policies): release sleep prevention when running on battery below
+  this threshold (`0` disables the safeguard).
+- `grace_seconds` (default `300.0`, clamped `0.0`–`3600.0`, applies when
+  `sleep_prevention_policy` is `"agents"`): idle grace period after the last
+  working session, guest relay session, or external hold clears. Relayed guest
+  sessions also age out after `agent_list.session_timeout_seconds` so abandoned
+  remote sessions cannot hold sleep prevention indefinitely.
+- `external_holds` (applies when `sleep_prevention_policy` is `"agents"`, **all
+  off by default** with `processes: []`, `files: []`):
+  - `poll_interval_seconds` (default `5.0`, clamped `1.0`–`300.0`): how often
+    configured process watches are polled.
+  - `processes`: list of `{ "pattern": "...", "match": "command" | "name" | "regex" | "pid", "enabled": true }`
+    rules (`command` substring of command line, `name` executable basename,
+    `regex` Python regex against command line, or positive integer/string `pid`).
+  - `files`: list of `{ "path": "...", "max_age_seconds": <optional positive seconds>, "enabled": true }`
+    rules. Missing files do not hold; when a regular file exists and passes
+    `max_age_seconds` (if set; invalid `max_age_seconds` values ignore the rule),
+    SidePulse checks for an `expires=<value>` line (Unix epoch seconds,
+    `YYYY-MM-DD HH:MM[:SS]`, or ISO-8601 timestamp) and holds only while
+    unexpired. Files without `expires=` hold while present and within
+    `max_age_seconds`. Watch errors are logged and treated as not held.
+
+```json
+{
+  "sleep_prevention_policy": "agents",
+  "sleep_prevention": {
+    "min_battery_percent": 20.0,
+    "grace_seconds": 300.0,
+    "external_holds": {
+      "poll_interval_seconds": 5.0,
+      "processes": [
+        { "pattern": "worker-runner --daemon", "match": "command", "enabled": true }
+      ],
+      "files": [
+        { "path": "~/run/worker.keepalive", "max_age_seconds": 3600, "enabled": true }
+      ]
+    }
+  }
+}
+```
 
 The daemon caches connected devices and refreshes discovery on USB or mount
 notifications: Disk Arbitration/IOKit on macOS, mount-table/USB events on Linux,

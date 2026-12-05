@@ -5492,14 +5492,22 @@ class AgentMonitorTests(unittest.TestCase):
             )
         )
 
-        with patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False):
+        clock = SimpleNamespace(now=100.0)
+        with (
+            patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False),
+            patch("sidepulse.daemon_runtime.time.monotonic", side_effect=lambda: clock.now),
+        ):
             daemon_runtime.DaemonRuntime.sync_keep_awake(fake, AgentMode.WORKING)
 
-        self.assertTrue(fake.keep_awake.process_running())
-        self.assertTrue(fake.closed_lid_awake.process_running())
+            self.assertTrue(fake.keep_awake.process_running())
+            self.assertTrue(fake.closed_lid_awake.process_running())
 
-        fake.agent_awake_grace_until_monotonic = None
-        with patch("sidepulse.daemon_runtime.sleep_helper_installed", return_value=False):
+            clock.now = 110.0
+            daemon_runtime.DaemonRuntime.sync_keep_awake(fake, AgentMode.IDLE_READY)
+            self.assertTrue(fake.keep_awake.process_running())
+            self.assertTrue(fake.closed_lid_awake.process_running())
+
+            clock.now = 410.0
             daemon_runtime.DaemonRuntime.sync_keep_awake(fake, AgentMode.IDLE_READY)
 
         self.assertFalse(fake.keep_awake.process_running())

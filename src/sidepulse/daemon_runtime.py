@@ -11,7 +11,12 @@ from dataclasses import asdict
 from .audit import append_status_history_record, status_history_record
 from .battery import BatterySnapshot, read_battery_snapshot
 from .device_writer import discover_devices, device_write_lock
-from .keep_awake import KeepAwakeController
+from .keep_awake import (
+    ExternalHoldMonitor,
+    KeepAwakeController,
+    evaluate_awake_request,
+    session_hold_active,
+)
 from .lid_sleep import (ClosedLidAwakeController, MacSleepSnapshot, external_display_is_active,
     read_lid_closed, read_mac_sleep_snapshot, run_pmset_displaysleepnow,
     sleep_helper_installed)
@@ -137,9 +142,15 @@ class DaemonRuntime:
         self.last_closed_lid_awake_error = None
         self.battery_sleep_safeguard_active = False
         self.battery_sleep_safeguard_reason = ''
+        self.external_holds = ExternalHoldMonitor()
         self.agent_awake_last_mode = None
+        self.agent_awake_last_active_hold = False
         self.agent_awake_grace_until_monotonic = None
         self.agent_awake_requested = False
+        self.external_hold_active = False
+        self.external_hold_reasons: tuple[str, ...] = ()
+        self.last_external_hold_errors: tuple[str, ...] = ()
+        self._applied_grace_seconds: float | None = None
         self.closed_lid_display_sleep_requested = False
         self.lid_closed_led_hold_active = False
         self.next_lid_poll = self.next_sleep_poll = self.next_history_sample = 0.0
@@ -284,6 +295,9 @@ class DaemonRuntime:
             'keep_awake_active': self.keep_awake.process_running(),
             'closed_lid_awake_active': self.closed_lid_awake.active(),
             'battery_safeguard_active': self.battery_sleep_safeguard_active,
+            'external_hold_active': self.external_hold_active,
+            'external_hold_reasons': list(self.external_hold_reasons),
+            'external_hold_errors': list(self.last_external_hold_errors),
             'app_update': dict(self.app_updates.state) if self.app_updates else {},
         }
     def close(self):
@@ -363,24 +377,26 @@ class DaemonRuntime:
 
         self.last_status_history_error = None
 
+    def _lid_agents_active(self) -> bool | None:
+        if self.last_snapshot is None:
+            return None
+        return bool(
+            self.last_snapshot.aggregate.active_count > 0
+            or self.agent_awake_requested
+        )
+
     def should_hold_lid_closed_led_state(self) -> bool:
-        agents_active = None
-        if self.last_snapshot is not None:
-            agents_active = self.last_snapshot.aggregate.active_count > 0
         return lid_closed_led_state_should_hold(
             lid_closed=self.last_lid_closed,
             sleep_prevention_policy=self.settings.sleep_prevention_policy,
-            agents_active=agents_active,
+            agents_active=self._lid_agents_active(),
             battery_safeguard_active=self.battery_sleep_safeguard_active,
         )
 
     def should_run_lid_close_animation(self) -> bool:
-        agents_active = None
-        if self.last_snapshot is not None:
-            agents_active = self.last_snapshot.aggregate.active_count > 0
         return lid_close_animation_should_run(
             sleep_prevention_policy=self.settings.sleep_prevention_policy,
-            agents_active=agents_active,
+            agents_active=self._lid_agents_active(),
         )
 
     def sync_keep_awake(
@@ -388,6 +404,13 @@ class DaemonRuntime:
         mode: AgentMode,
         battery_snapshot: BatterySnapshot | None = None,
     ) -> None:
+        grace_seconds = getattr(self.settings, "sleep_prevention_grace_seconds", None)
+        if grace_seconds is not None and grace_seconds != getattr(
+            self, "_applied_grace_seconds", None
+        ):
+            self.keep_awake.grace_seconds = grace_seconds
+            self._applied_grace_seconds = grace_seconds
+
         agents_active = self.update_agent_awake_request(mode)
         safeguard_active, safeguard_reason = sleep_prevention_battery_safeguard(
             battery_snapshot,
@@ -406,6 +429,10 @@ class DaemonRuntime:
             policy,
             agents_active=agents_active,
         ) and not safeguard_active
+        if policy == SLEEP_PREVENTION_AGENTS and not safeguard_active:
+            self.keep_awake.grace_until_monotonic = self.agent_awake_grace_until_monotonic
+        else:
+            self.keep_awake.grace_until_monotonic = None
         was_running = self.keep_awake.process_running()
         self.keep_awake.update_requested(should_hold, mode=mode)
         is_running = self.keep_awake.process_running()
@@ -418,34 +445,69 @@ class DaemonRuntime:
 
         self.sync_closed_lid_awake(agents_active=agents_active)
 
+    def _evaluate_external_hold(self) -> bool:
+        external_holds = getattr(self, "external_holds", None)
+        external_settings = getattr(
+            self.settings, "sleep_prevention_external_holds", None
+        )
+        policy = getattr(self.settings, "sleep_prevention_policy", SLEEP_PREVENTION_AGENTS)
+        if (
+            external_holds is None
+            or external_settings is None
+            or policy != SLEEP_PREVENTION_AGENTS
+        ):
+            if external_holds is not None:
+                external_holds.reset_process_cache()
+            was_active = getattr(self, "external_hold_active", False)
+            self.external_hold_active = False
+            self.external_hold_reasons = ()
+            self.last_external_hold_errors = ()
+            if was_active:
+                log_runtime("external_hold=released")
+            return False
+
+        evaluation = external_holds.evaluate(external_settings)
+        was_active = getattr(self, "external_hold_active", False)
+        previous_errors = getattr(self, "last_external_hold_errors", ())
+        self.external_hold_active = evaluation.active
+        self.external_hold_reasons = evaluation.reasons
+        self.last_external_hold_errors = evaluation.errors
+        if evaluation.active and not was_active:
+            log_runtime(f"external_hold=active ({', '.join(evaluation.reasons)})")
+        elif not evaluation.active and was_active:
+            log_runtime("external_hold=released")
+        if evaluation.errors != previous_errors:
+            for error in evaluation.errors:
+                log_runtime(f"external_hold error: {error}")
+        return evaluation.active
+
     def update_agent_awake_request(self, mode: AgentMode) -> bool:
         current = time.monotonic()
-        if mode in {
-            AgentMode.WORKING,
-            AgentMode.TOOL_RUNNING,
-            AgentMode.LONG_TASK_PROGRESS,
-        }:
-            self.agent_awake_grace_until_monotonic = None
-            requested = True
-        elif mode in {
-            AgentMode.COMPLETED,
-            AgentMode.WAITING_FOR_INPUT,
-            AgentMode.BLOCKED_ERROR,
-        }:
-            if (
-                self.agent_awake_last_mode != mode
-                or self.agent_awake_grace_until_monotonic is None
-            ):
-                self.agent_awake_grace_until_monotonic = (
-                    current + self.keep_awake.grace_seconds
-                )
-            requested = current < self.agent_awake_grace_until_monotonic
-        else:
-            requested = (
-                self.agent_awake_grace_until_monotonic is not None
-                and current < self.agent_awake_grace_until_monotonic
+        snapshot = getattr(self, "last_snapshot", None)
+        statuses = snapshot.statuses if snapshot is not None else None
+        collected_at = snapshot.collected_at if snapshot is not None else None
+        external_active = DaemonRuntime._evaluate_external_hold(self)
+        active_hold = (
+            session_hold_active(
+                mode,
+                statuses,
+                now=collected_at,
+                stale_after_seconds=getattr(self.settings, "session_timeout_seconds", None),
             )
-
+            or external_active
+        )
+        requested, self.agent_awake_grace_until_monotonic = evaluate_awake_request(
+            mode,
+            now=current,
+            grace_seconds=self.keep_awake.grace_seconds,
+            last_mode=getattr(self, "agent_awake_last_mode", None),
+            last_active_hold=getattr(self, "agent_awake_last_active_hold", False),
+            grace_until_monotonic=getattr(
+                self, "agent_awake_grace_until_monotonic", None
+            ),
+            active_hold=active_hold,
+        )
+        self.agent_awake_last_active_hold = active_hold
         self.agent_awake_last_mode = mode
         self.agent_awake_requested = requested
         return requested
