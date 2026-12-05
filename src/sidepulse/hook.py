@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from .audit import append_status_audit_record
-from .collector import StatusMetadata, read_recent_lines, status_from_event, title_from_event
-from .ipc import send_hook_event
+from .collector import StatusMetadata, project_dir_from_event, status_from_event, title_from_event
+from .text_utils import read_recent_lines
 from .origin import annotate_payload_with_origin
 from .providers import detect_log_path, infer_provider_from_payload, parse_log_line
 
@@ -91,7 +91,7 @@ def write_hook_status_audit(provider: str, line: dict[str, Any]) -> None:
         )
         if record is None:
             return
-        metadata = StatusMetadata(cwd=record.cwd, title=title_from_event(record))
+        metadata = StatusMetadata(cwd=project_dir_from_event(record), title=title_from_event(record))
         append_status_audit_record(record, status_from_event(record, metadata))
     except Exception:
         pass
@@ -146,20 +146,12 @@ def junie_process_id() -> int | None:
 
 def junie_process_context() -> tuple[int | None, dict[str, str] | None]:
     try:
-        from .origin import origin_from_processes, process_ancestry, process_basename
+        from .origin import is_junie_process, origin_from_processes, process_ancestry
 
         ancestry = process_ancestry(os.getppid())
         origin = origin_from_processes("junie", ancestry)
         for info in ancestry:
-            command = info.command.lower()
-            if process_basename(info) == "junie" or any(
-                marker in command
-                for marker in (
-                    "/junie.app/",
-                    "junie-release-",
-                    "matterhorn.ej.app.cli.standalone",
-                )
-            ):
+            if is_junie_process(info):
                 return info.pid, origin.to_payload() if origin is not None else None
     except Exception:
         pass
@@ -193,7 +185,15 @@ def latest_junie_hook_context(
 def hook_log_main(provider: str, log_path: Path, event: str | None = None) -> int:
     try:
         payload_text = sys.stdin.read()
-        if provider == "cursor" and event:
+        if provider == "antigravity":
+            from .antigravity_hook import normalize_payload
+
+            raw = json.loads(payload_text)
+            normalized = normalize_payload(event, raw) if isinstance(raw, dict) else None
+            if normalized is None:
+                return 0
+            payload_text = json.dumps(normalized)
+        elif provider == "cursor" and event:
             from .cursor_hook import normalize_payload
 
             try:
@@ -227,18 +227,17 @@ def hook_log_main(provider: str, log_path: Path, event: str | None = None) -> in
             pass
         try:
             if not hook_event_socket_disabled():
-                send_hook_event(actual_provider, line)
-                from .relay import candidate_relay_event_socket_paths
-
-                for relay_socket in candidate_relay_event_socket_paths():
-                    if send_hook_event(
-                        actual_provider,
-                        line,
-                        socket_path=relay_socket,
-                    ):
-                        break
+                from .program_adapter import hook_report
+                from .program_transport import submit_status
+                report = hook_report(actual_provider, line)
+                if report is not None:
+                    submit_status(report, timeout=0.2)
         except Exception:
             pass
     except Exception:
         return 0
+    finally:
+        if provider == "antigravity":
+            # "allow" defers to the normal tool policy. "auto_approve" would bypass prompts.
+            print('{"decision":"allow"}' if event == "PreToolUse" else "{}")
     return 0
