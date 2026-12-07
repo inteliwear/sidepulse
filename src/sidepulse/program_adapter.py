@@ -134,6 +134,10 @@ def hook_report(provider: str, line: dict) -> dict | None:
         'title': title, 'title_source': 'session' if session_title else 'prompt',
     }
     result = provider_report(provider, scope, status, context)
+    if provider == 'codex':
+        from .codex_approvals import command_identity
+        if identity := command_identity(line):
+            result['_codex_command'] = identity
     if provider == 'claude':
         add_claude_browser_wait(result, record)
     result['request_id'] = base['request_id']

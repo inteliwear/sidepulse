@@ -264,6 +264,8 @@ class ProgramState:
         self._events = OrderedDict()
         self._cursors = {}
         self._event_serial = time.time_ns() // 1000
+        from .codex_approvals import CodexApprovals
+        self.codex_approvals = CodexApprovals()
 
     def submit(
         self, report: dict, *, observed_at: int | None = None,
@@ -351,6 +353,7 @@ class ProgramState:
                     update['_waiting_tool'] = identifier(wait.get('call'), 'tool call')
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
+                self.codex_approvals.observe(report, update)
                 self._apply_update('local', update)
                 if suppressed:
                     self._suppressed.add(scope)

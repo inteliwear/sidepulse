@@ -82,6 +82,7 @@ class SidePulseService:
                 config = load_relay_config()
                 self.sync_receiver(config)
                 try:
+                    self.program_state.codex_approvals.poll(self.program_state)
                     self.program_state.check_tool_waits()
                     self.runtime.poll()
                 except Exception as exc:
