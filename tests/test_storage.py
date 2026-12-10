@@ -8,6 +8,13 @@ from sidepulse import storage, usb_control as usb
 from sidepulse.cli import build_sidepulse_parser
 
 
+@pytest.fixture(autouse=True)
+def no_physical_pros():
+    original_find_pros = storage.find_pros
+    with patch.object(storage, 'find_pros', return_value=[]):
+        yield original_find_pros
+
+
 DOT = dict(serial='SPD-000006', bus=2, address=1, device='/dev/sidepulse-usb/Dot-002-001')
 
 
@@ -155,3 +162,86 @@ def test_storage_protocol_polls_until_flash_save_acknowledged():
     calls = dev._transfer.call_args_list
     assert [(call.args[0:3]) for call in calls] == [(0xc0, 0x53, 0), (0x40, 0x52, 1),
                                                    (0xc0, 0x53, 0), (0xc0, 0x53, 0), (0x40, 0x55, 0)]
+
+
+PRO = dict(serial='SPP-000402', device='/Volumes/SidePulse', product='pro')
+
+
+@pytest.mark.parametrize('action', ['on', 'readonly'])
+def test_pro_change_uses_control_reads_and_reports_reinsertion(action, capsys):
+    initial = dict(storage_supported=True, storage_saved='on', storage_active='on')
+    with patch.object(storage, 'find_dots', return_value=[]), \
+         patch.object(storage, 'find_pros', return_value=[PRO]), \
+         patch.object(storage, 'Channel') as opened, \
+         patch.object(storage, 'device_write_lock') as lock, \
+         patch.object(storage, 'eject_storage') as eject:
+        channel = opened.return_value.__enter__.return_value
+        channel.status.return_value = initial
+        channel.upload.return_value = dict(initial, storage_saved=action)
+        assert run(action, device=PRO['serial'], json=True) == 0
+        channel.upload.assert_called_once_with(action.encode('ascii'), 'STORAGE.CFG')
+        opened.assert_called_once_with(Path('/Volumes/SidePulse/setup.html'))
+        lock.assert_called_once_with(Path(PRO['device']))
+        eject.assert_not_called()
+    result = json.loads(capsys.readouterr().out)[0]
+    assert result['saved'] == action and result['active'] == 'on'
+    assert result['reinsert_required'] == (action == 'readonly')
+
+
+def test_pro_status_has_no_upload(capsys):
+    with patch.object(storage, 'find_dots', return_value=[DOT]), \
+         patch.object(storage, 'find_pros', return_value=[PRO]), \
+         patch.object(storage, 'Channel') as opened, \
+         patch.object(storage, 'device_write_lock'), patch.object(usb, 'Device') as usb_open:
+        channel = opened.return_value.__enter__.return_value
+        channel.status.return_value = dict(storage_supported=True, storage_saved='on', storage_active='readonly')
+        assert run('status', device=PRO['device']) == 0
+        channel.upload.assert_not_called()
+        usb_open.assert_not_called()
+    assert 'safely eject and reinsert' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('devices,action', [([PRO], 'off'), ([DOT], 'readonly'), ([DOT, PRO], 'on'), ([DOT, PRO], 'readonly')])
+def test_reject_wrong_model_and_ambiguous_changes_before_io(devices, action):
+    with patch.object(storage, 'find_dots', return_value=[d for d in devices if d is DOT]), \
+         patch.object(storage, 'find_pros', return_value=[d for d in devices if d is PRO]), \
+         patch.object(storage, 'Channel') as pro_open, patch.object(usb, 'Device') as dot_open:
+        assert run(action) == 1
+        pro_open.assert_not_called()
+        dot_open.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['unsupported', 'unconfirmed', 'transport'])
+def test_pro_failures_do_not_report_success_or_retry(failure, capsys):
+    with patch.object(storage, 'find_dots', return_value=[]), \
+         patch.object(storage, 'find_pros', return_value=[PRO]), \
+         patch.object(storage, 'Channel') as opened, patch.object(storage, 'device_write_lock'):
+        channel = opened.return_value.__enter__.return_value
+        initial = dict(storage_supported=failure != 'unsupported', storage_saved='on', storage_active='on')
+        channel.status.return_value = initial
+        channel.upload.return_value = initial
+        if failure == 'transport':
+            channel.upload.side_effect = OSError('lost acknowledgement')
+        assert run('readonly') == 1
+        assert channel.upload.call_count == (0 if failure == 'unsupported' else 1)
+    assert 'SidePulse storage failed' in capsys.readouterr().err
+
+
+def test_select_dot_serial_does_not_open_connected_pro():
+    with patch.object(storage, 'find_dots', return_value=[DOT]), \
+         patch.object(storage, 'find_pros', return_value=[PRO]), \
+         patch.object(storage, 'Channel') as opened, patch.object(usb, 'Device') as dot_open:
+        dot_open.return_value.__enter__.return_value.storage_status.return_value = dict(saved=True, active=True, state='READY')
+        assert run('on', device=DOT['serial']) == 0
+        opened.assert_not_called()
+
+
+def test_discover_pros_ignores_dots_and_unreadable_volumes(no_physical_pros):
+    from types import SimpleNamespace
+    roots = [Path('/Volumes/Pro'), Path('/Volumes/Dot'), Path('/Volumes/Other')]
+    with patch.object(storage, 'discover_mounted_devices', return_value=[SimpleNamespace(root=p) for p in roots]), \
+         patch.object(storage, 'read_device', side_effect=[
+             SimpleNamespace(root=roots[0], product='pro', serial='SPP-000402'),
+             SimpleNamespace(root=roots[1], product='dot', serial='SPD-000006'),
+             storage.FirmwareError('not a device')]):
+        assert no_physical_pros() == [dict(PRO, device=str(roots[0]))]
