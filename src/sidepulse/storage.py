@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -63,7 +64,13 @@ def pro_storage(pro, action):
     with device_write_lock(root), Channel(root / 'setup.html') as channel:
         status = channel.status()
         if not status.get('storage_supported'):
-            raise RuntimeError('This Pro firmware does not support storage switching; update its firmware.')
+            command = shlex.join(['sidepulse', 'firmware', 'upgrade', '--device', str(root)])
+            raise RuntimeError(
+                'This Pro firmware does not support storage switching.\n'
+                f'Check for a firmware update with:\n  {command}\n'
+                'For a supplied Pro firmware ZIP, add --file /path/to/firmware.zip.\n'
+                'Safely eject and reinsert after updating.'
+            )
         if action != 'status':
             try:
                 status = channel.upload(action.encode('ascii'), 'STORAGE.CFG')
