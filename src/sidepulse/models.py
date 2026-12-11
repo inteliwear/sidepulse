@@ -7,6 +7,7 @@ from typing import Any
 
 
 REMOTE_HERDR_ORIGIN = "Herdr · "
+RELAY_ORIGIN_PREFIX = "relay-"
 
 
 class AgentMode(str, Enum):
@@ -89,6 +90,10 @@ class AgentStatus:
     @property
     def is_remote_herdr(self) -> bool:
         return bool(self.origin and self.origin.startswith(REMOTE_HERDR_ORIGIN))
+
+    @property
+    def is_relay(self) -> bool:
+        return bool(self.origin and self.origin.startswith(RELAY_ORIGIN_PREFIX))
 
     @property
     def priority(self) -> int:
