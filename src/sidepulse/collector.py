@@ -1153,7 +1153,7 @@ def mode_for_event(record: HookEvent) -> AgentMode | None:
         if record.provider == "antigravity" and record.tool_name in {"ask_question", "ask_permission"}:
             return AgentMode.WAITING_FOR_INPUT
         if codex_question_tool(record) or (
-            record.provider == "junie" and record.tool_name == "AskUserQuestion"
+            record.provider in {"claude", "junie"} and record.tool_name == "AskUserQuestion"
         ):
             return AgentMode.WAITING_FOR_INPUT
         return AgentMode.TOOL_RUNNING

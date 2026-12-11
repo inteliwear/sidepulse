@@ -113,12 +113,13 @@ def hook_report(provider: str, line: dict) -> dict | None:
     status = {'state': states[mode]}
     if record.agent_id:
         status['id'] = 'agents/' + hashlib.sha256(record.agent_id.encode()).hexdigest()[:32]
-    if record.event_name == 'PermissionRequest' and status['state'] == 'blocked':
+    claude_question = provider == 'claude' and record.tool_name == 'AskUserQuestion'
+    if record.event_name == 'PermissionRequest' and status['state'] == 'blocked' and not claude_question:
         status['id'] = wait_id(record)
     if status['state'] == 'blocked':
-        permission = 'permission' in record.event_name.lower() or (
+        permission = not claude_question and ('permission' in record.event_name.lower() or (
             provider == 'antigravity' and record.tool_name == 'ask_permission'
-        )
+        ))
         status['kind'] = 'permission' if permission else 'question'
     message = interpreted.message
     if mode == 'waiting_for_input':
@@ -134,8 +135,20 @@ def hook_report(provider: str, line: dict) -> dict | None:
         'title': title, 'title_source': 'session' if session_title else 'prompt',
     }
     result = provider_report(provider, scope, status, context)
+    if provider == 'codex':
+        from .codex_approvals import command_identity
+        if identity := command_identity(record.raw):
+            result['_codex_command'] = identity
     if provider == 'claude':
         add_claude_browser_wait(result, record)
+        # All agents share a session scope. A background agent cannot answer
+        # another agent's question, even when its own tool/turn finishes.
+        result['_question_guard'] = {
+            'tool': 'AskUserQuestion',
+            'release': (claude_question
+                        or record.event_name in {'UserPromptSubmit', 'Stop', 'SubagentStop', 'Interrupt', 'SessionEnd', 'SessionStart'}
+                        or mode == 'blocked_error' or explicit_mode_for_record(record) is not None),
+        }
     result['request_id'] = base['request_id']
     from .herdr import current_pane_scope
     if pane_scope := current_pane_scope():

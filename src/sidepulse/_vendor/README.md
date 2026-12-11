@@ -14,3 +14,8 @@ mount-to-USB selection, and ambiguous-write reconciliation are added here.
 LED writes use the model-specific transport on firmware 1.1 or newer. The
 firmware updater also uses READ2ME for a Pro mounted read-only on macOS.
 Dot USB control can enable the drive for a copy-based firmware update.
+
+Pro storage support is synced from firmware commit
+`131045f9cc508b41cde881c24b3f4940527e1f18` (2026-12-10): target 3
+(`STORAGE.CFG`) and status extension bytes 58–60. The local shared `_MacFile`
+transport remains in use. The wire format is documented in `rpfirmware/READ2ME.md` in that repository.

@@ -175,6 +175,29 @@ After the transfer, leave the device connected for at least 10 seconds, then
 reconnect it and run `sidepulse firmware version` to confirm the installed
 version. Use `sidepulse firmware version --json` for machine-readable output.
 
+### Read-only storage on SidePulse Pro
+
+On macOS, Pro firmware with storage-switching support accepts:
+
+```sh
+sidepulse storage status
+sidepulse storage readonly --device SPP-000402
+sidepulse storage on --device SPP-000402
+sidepulse storage status --device /Volumes/SidePulse --json
+```
+
+Replace the example serial with yours. With multiple devices connected,
+`--device` is required when changing a setting. The Pro saves the mode through
+reads of `setup.html`, so restoring writable mode also works on a read-only
+mount. Safely eject and physically reinsert the card to apply a change.
+`status` shows both the saved setting and the active setting since boot.
+
+The default is `on` (writable). `readonly` advertises the SD read-only flag;
+the firmware continues accepting writes and erases, while hosts may mount it
+read-only. LED control and firmware updates remain available through READ2ME.
+Older Pro firmware must be updated before using these commands. Pro does not
+support `storage off`; Dot does not support `storage readonly`.
+
 ### USB storage on SidePulse Dot
 
 Enable or disable the Dot's disk drive while keeping USB control available:
@@ -190,7 +213,7 @@ disabling storage, reconnects USB automatically, and verifies the new setting.
 No unplug is needed. Close any files open on the Dot first; if ejection fails,
 the command stops. This requires Dot firmware with storage-control support.
 
-With multiple Dots connected, choose one using its serial or USB selector from
+With multiple devices connected, choose the Dot using its serial or USB selector from
 `sidepulse storage status`:
 
 ```sh

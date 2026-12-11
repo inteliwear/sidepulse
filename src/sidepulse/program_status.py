@@ -264,6 +264,8 @@ class ProgramState:
         self._events = OrderedDict()
         self._cursors = {}
         self._event_serial = time.time_ns() // 1000
+        from .codex_approvals import CodexApprovals
+        self.codex_approvals = CodexApprovals()
 
     def submit(
         self, report: dict, *, observed_at: int | None = None,
@@ -328,8 +330,17 @@ class ProgramState:
                 # A parallel tool may return while the monitored call is still open.
                 ignored = ignored or report['_finished_tool'] != previous['_waiting_tool']
             if previous is not None and previous['status']['state'] == 'blocked':
+                question_guard = report.get('_question_guard')
                 ignored = ignored or report.get('unless_state') == 'blocked' or (
                     guard_kind is not None and previous['status'].get('kind') == guard_kind
+                ) or (
+                    isinstance(question_guard, dict)
+                    and previous['status'].get('kind') == 'question'
+                    and previous.get('context', {}).get('tool_name') == question_guard.get('tool')
+                    and (question_guard.get('release') is not True or (
+                        update.get('context', {}).get('agent_id') is not None
+                        and previous.get('context', {}).get('agent_id') != update['context']['agent_id']
+                    ))
                 ) or (
                     not suppressed and wait_cleared_at is not None
                     and previous['updated_at'] > wait_cleared_at
@@ -351,6 +362,7 @@ class ProgramState:
                     update['_waiting_tool'] = identifier(wait.get('call'), 'tool call')
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
+                self.codex_approvals.observe(report, update)
                 self._apply_update('local', update)
                 if suppressed:
                     self._suppressed.add(scope)
