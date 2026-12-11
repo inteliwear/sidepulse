@@ -330,8 +330,17 @@ class ProgramState:
                 # A parallel tool may return while the monitored call is still open.
                 ignored = ignored or report['_finished_tool'] != previous['_waiting_tool']
             if previous is not None and previous['status']['state'] == 'blocked':
+                question_guard = report.get('_question_guard')
                 ignored = ignored or (
                     guard_kind is not None and previous['status'].get('kind') == guard_kind
+                ) or (
+                    isinstance(question_guard, dict)
+                    and previous['status'].get('kind') == 'question'
+                    and previous.get('context', {}).get('tool_name') == question_guard.get('tool')
+                    and (question_guard.get('release') is not True or (
+                        update.get('context', {}).get('agent_id') is not None
+                        and previous.get('context', {}).get('agent_id') != update['context']['agent_id']
+                    ))
                 ) or (
                     not suppressed and wait_cleared_at is not None
                     and previous['updated_at'] > wait_cleared_at

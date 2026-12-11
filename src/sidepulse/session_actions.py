@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from .claude_desktop import claude_desktop_link
 from .jetbrains import (
     JETBRAINS_IDES,
     JetBrainsIDE,
@@ -51,7 +52,7 @@ def session_deep_link(status: AgentStatus) -> str | None:
     if provider == "codex" and session_id:
         return f"codex://threads/{quote(session_id, safe='')}"
     if provider == "claude":
-        return "claude://"
+        return claude_desktop_link(session_id)
     return None
 
 
