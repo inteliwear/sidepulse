@@ -153,6 +153,13 @@ def hook_report(provider: str, line: dict) -> dict | None:
     from .herdr import current_pane_scope
     if pane_scope := current_pane_scope():
         result.update(scope=pane_scope, _hook_scope=scope)
+    if record.event_name == 'SessionEnd' and not record.agent_id:
+        result['_hook_permission_action'] = 'end'
+    elif record.event_name == 'PermissionRequest':
+        result['_hook_permission_action'] = 'wait'
+    elif (record.event_name in {'Stop', 'SubagentStop', 'Interrupt', 'SessionEnd', 'UserPromptSubmit'}
+          or (record.event_name != 'Notification' and status['state'] != 'blocked')):
+        result['_hook_permission_action'] = 'release'
     if record.event_name == 'Notification':
         result['unless_state'] = 'done'
     if (provider == 'codex' and not codex_question_tool(record)
