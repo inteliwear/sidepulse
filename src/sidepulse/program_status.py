@@ -374,6 +374,35 @@ class ProgramState:
                     self._receipts.popitem(last=False)
             return copy.deepcopy(ack)
 
+    def reconcile_claude_session_idle(self, now: datetime) -> None:
+        """Use explicit local client metadata, never silence or transcripts."""
+        from .claude_session_state import CLAUDE_SESSION_IDLE_GRACE_SECONDS, confirmed_idle_at
+        with self.lock:
+            candidates = tuple((key, update) for key, update in self._sessions.items()
+                if key[:2] == ('local', self.publisher)
+                and update['status']['state'] == 'working'
+                and update.get('context', {}).get('provider') == 'claude'
+                and update['context'].get('session_id')
+                and not update['context'].get('agent_id')
+                and update['context'].get('event_name') == 'UserPromptSubmit'
+                and now.timestamp() - update['updated_at'] / 1000 >= CLAUDE_SESSION_IDLE_GRACE_SECONDS)
+        for key, previous in candidates:
+            idle_at = confirmed_idle_at(previous['context']['session_id'],
+                after=datetime.fromtimestamp(previous['updated_at'] / 1000, timezone.utc), now=now)
+            if idle_at is None:
+                continue
+            with self.lock:
+                # A newer hook or another reconciler wins while metadata is read.
+                if self._sessions.get(key) is not previous:
+                    continue
+                status = {**previous['status'], 'state': 'idle'}
+                status.pop('msg', None)
+                update = validate_update({**previous, 'status': status,
+                    'context': {**previous['context'], 'mode': 'idle_ready', 'event_name': 'SessionIdle'},
+                    'seq': self._sequences[key] + 1, 'updated_at': int(idle_at.timestamp() * 1000)})
+                self._apply_update('local', update)
+                self._revision += 1
+
     def check_tool_waits(self) -> None:
         # Keep the deadline on the current local row. Replacing or removing that
         # row cancels it, even if the session ends on the same tick.
