@@ -83,6 +83,7 @@ def hook_report(provider: str, line: dict) -> dict | None:
         StatusMetadata,
         codex_question_tool,
         explicit_mode_for_record,
+        is_implicit_idle_reminder,
         project_dir_from_event,
         prompt_title_from_event,
         provider_session_title,
@@ -155,6 +156,8 @@ def hook_report(provider: str, line: dict) -> dict | None:
         result.update(scope=pane_scope, _hook_scope=scope)
     if record.event_name == 'Notification':
         result['unless_state'] = 'done'
+        if is_implicit_idle_reminder(record, interpreted.mode):
+            result['_hook_idle_reminder'] = True
     if (provider == 'codex' and not codex_question_tool(record)
             and record.event_name not in {'UserPromptSubmit', 'Stop', 'SubagentStop', 'Interrupt', 'SessionEnd', 'SessionStart'}
             and mode != 'blocked_error' and explicit_mode_for_record(record) is None):
