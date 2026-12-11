@@ -48,6 +48,13 @@ macOS and Linux. The macOS integrations group lists SD card ejection prevention
 unchecked skips its setup for this run. The core CLI and background service are
 included in every install.
 
+If SidePulse stays idle while Codex is working, open **Settings → Hooks** in
+the Codex desktop app or run `/hooks` in the Codex CLI. Review and trust any
+pending entries whose command runs SidePulse’s `hook_entry.py` with
+`--provider codex`. Send a new prompt and check that SidePulse shows **Working**.
+If a hook definition changes after an update, Codex may ask you to
+[review it again](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks).
+
 The one-command installer sets up SD card ejection prevention as a system-wide
 LaunchDaemon so it can run before login. Selecting it requests administrator
 approval during interactive setup. Setup removes the old per-user guard after
