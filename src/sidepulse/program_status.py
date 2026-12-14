@@ -222,6 +222,26 @@ def _ignore_pane_update(previous: dict, update: dict) -> bool:
     return source == TERMINAL_EVENT and old_source not in {HERDR_EVENT, TERMINAL_EVENT}
 
 
+def _account_hook_permissions(pending: dict, update: dict, action: str | None) -> dict:
+    state = update['status']['state']
+    if state == 'clear' or action == 'end':
+        return {}
+    if action in {'wait', 'release'}:
+        pending = pending.copy()
+        # A resolved Codex decision has no status ID, but retains the hook owner.
+        owner = update.get('context', {}).get('agent_id', '')
+        pending.pop(owner, None)
+        if action == 'wait' and state == 'blocked':
+            if len(pending) >= MAX_SESSIONS:
+                raise StatusError('Too many pending hook permission owners')
+            pending[owner] = update.copy()
+        elif pending and state in {'idle', 'working', 'done'}:
+            # Restore private invocation metadata as well as the visible wait.
+            waiting = next(reversed(pending.values()))
+            update.update(waiting, seq=update['seq'], updated_at=update['updated_at'])
+    return pending
+
+
 def installation_publisher(path=None) -> str:
     """An installation identity survives hostname and network-interface changes."""
     from .settings import default_config_dir
@@ -256,6 +276,9 @@ class ProgramState:
         self.lock = threading.RLock()
         self._sessions = OrderedDict()
         self._closed_sessions = {}
+        # Outstanding waits are local bookkeeping. Only the visible owner's
+        # status and context belong in the update sent to subscribers.
+        self._hook_permissions = {}
         # Clear records keep a replay guard within the same bounded latest-session set.
         self._sequences = OrderedDict()
         self._suppressed = set()
@@ -280,6 +303,9 @@ class ProgramState:
         guard_kind = report.get('unless_kind')
         if 'unless_kind' in report and (not isinstance(guard_kind, str) or guard_kind not in KINDS):
             raise StatusError('Unknown blocked kind guard')
+        action = report.get('_hook_permission_action')
+        if action is not None and (not isinstance(action, str) or action not in {'wait', 'release', 'end'}):
+            raise StatusError('Unknown hook permission action')
         receipt = report.get('request_id')
         if receipt is not None:
             identifier(receipt, 'request_id')
@@ -329,32 +355,43 @@ class ProgramState:
             if previous and '_waiting_tool' in previous and report.get('_finished_tool'):
                 # A parallel tool may return while the monitored call is still open.
                 ignored = ignored or report['_finished_tool'] != previous['_waiting_tool']
+            hold_question = False
             if previous is not None and previous['status']['state'] == 'blocked':
-                question_guard = report.get('_question_guard')
-                ignored = ignored or (
-                    guard_kind is not None and previous['status'].get('kind') == guard_kind
-                ) or (
-                    isinstance(question_guard, dict)
-                    and previous['status'].get('kind') == 'question'
-                    and previous.get('context', {}).get('tool_name') == question_guard.get('tool')
-                    and (question_guard.get('release') is not True or (
-                        update.get('context', {}).get('agent_id') is not None
-                        and previous.get('context', {}).get('agent_id') != update['context']['agent_id']
-                    ))
-                ) or (
-                    not suppressed and wait_cleared_at is not None
-                    and previous['updated_at'] > wait_cleared_at
-                )
+                kind = previous['status'].get('kind')
+                if kind == 'question':
+                    guard = report.get('_question_guard')
+                    old_context = previous.get('context', {})
+                    agent = update.get('context', {}).get('agent_id')
+                    same_owner = old_context.get('agent_id') == agent
+                    hold_question = guard_kind == 'question' or (
+                        isinstance(guard, dict)
+                        and ('tool' not in guard or old_context.get('tool_name') == guard['tool'])
+                        and (guard.get('release') is not True or (agent is not None and not same_owner))
+                    )
+                    # A hidden sibling can change its pending permission
+                    # without replacing the question or forwarding an event.
+                    if hold_question and (same_owner or suppressed or action not in {'wait', 'release'}):
+                        ignored = True
+                elif guard_kind is not None and guard_kind == kind:
+                    ignored = True
+                if not suppressed and wait_cleared_at is not None and previous['updated_at'] > wait_cleared_at:
+                    ignored = True
             if herdr_pane:
                 hook_scope = report.get('_hook_scope')
                 if isinstance(hook_scope, str) and hook_scope in self._suppressed:
                     ignored = True
                 if previous and not (previous['status']['state'] == 'done' and now - previous['updated_at'] > 1200000):
                     ignored = ignored or _ignore_pane_update(previous, update)
+            pending = None
             if not ignored:
                 sequence = report.get('seq', update['seq'])
                 if type(sequence) is not int or sequence != update['seq']:
                     raise StatusError('Sequence gap or duplicate; submit without seq locally')
+                # Observe the incoming hook before restoring a sibling's wait.
+                self.codex_approvals.observe(report, update)
+                pending = self._hook_permissions.get(key, {}) if previous is not None else {}
+                pending = _account_hook_permissions(pending, update, action)
+            if not ignored and not hold_question:
                 if t3_scan and (previous is None or previous.get('_t3_scan')):
                     update['_t3_scan'] = True
                 wait = report.get('_tool_wait')
@@ -362,11 +399,16 @@ class ProgramState:
                     update['_waiting_tool'] = identifier(wait.get('call'), 'tool call')
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
-                self.codex_approvals.observe(report, update)
                 self._apply_update('local', update)
                 if suppressed:
                     self._suppressed.add(scope)
                 self._revision += 1
+            if pending is not None:
+                # Commit owners only after any visible update was accepted.
+                if pending:
+                    self._hook_permissions[key] = pending
+                else:
+                    self._hook_permissions.pop(key, None)
             ack = {'ok': True, 'seq': self._sequences.get(key, 0), 'revision': self._revision}
             if receipt:
                 self._receipts[receipt] = (request, ack)
@@ -461,6 +503,8 @@ class ProgramState:
         self._sequences.pop(key, None)
         self._sequences[key] = update['seq']
         self._sessions.pop(key, None)
+        if update['status']['state'] == 'clear':
+            self._hook_permissions.pop(key, None)
         if update['status']['state'] != 'clear':
             self._closed_sessions.pop(key, None)
             self._sessions[key] = update
@@ -480,10 +524,12 @@ class ProgramState:
         else:
             self._closed_sessions.pop(key, None)
         while len(self._sessions) > MAX_SESSIONS:
-            self._sessions.popitem(last=False)
+            oldest, _ = self._sessions.popitem(last=False)
+            self._hook_permissions.pop(oldest, None)
         while len(self._sequences) > MAX_SESSIONS * 2:
             oldest, _ = self._sequences.popitem(last=False)
             self._sessions.pop(oldest, None)
+            self._hook_permissions.pop(oldest, None)
             if oldest[0] == 'local':
                 self._suppressed.discard(oldest[2])
 
@@ -549,6 +595,7 @@ class ProgramState:
                 self._append_event(sender, {'v': 1, 'type': 'program_status', 'status': {'state': 'clear'},
                     'publisher': publisher, 'scope': scope, 'updated_at': int(datetime.now(timezone.utc).timestamp() * 1000)})
                 self._sessions.pop(key, None)
+                self._hook_permissions.pop(key, None)
                 del self._sequences[key]
 
     @staticmethod
@@ -597,6 +644,7 @@ class ProgramState:
         with self.lock:
             self._sessions.clear()
             self._closed_sessions.clear()
+            self._hook_permissions.clear()
             self._sequences.clear()
             self._suppressed.clear()
             self._receipts.clear()

@@ -1479,7 +1479,7 @@ def track_pending_permissions(
                 pending_permissions_by_key.pop(record.status_key, None)
         return
 
-    if record.event_name in {"Stop", "Interrupt", "SessionEnd", "UserPromptSubmit"}:
+    if record.event_name in {"Stop", "SubagentStop", "Interrupt", "SessionEnd", "UserPromptSubmit"}:
         pending_permissions_by_key.pop(record.status_key, None)
 
 
