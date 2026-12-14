@@ -139,6 +139,9 @@ def hook_report(provider: str, line: dict) -> dict | None:
         from .codex_approvals import command_identity
         if identity := command_identity(line):
             result['_codex_command'] = identity
+        if record.agent_id and record.event_name == 'SubagentStop' and mode == 'completed':
+            # Finishing a child cannot answer a different agent's question.
+            result['_question_guard'] = {'release': True}
     if provider == 'claude':
         add_claude_browser_wait(result, record)
         # All agents share a session scope. A background agent cannot answer
@@ -155,7 +158,7 @@ def hook_report(provider: str, line: dict) -> dict | None:
         result.update(scope=pane_scope, _hook_scope=scope)
     if record.event_name == 'SessionEnd' and not record.agent_id:
         result['_hook_permission_action'] = 'end'
-    elif record.event_name == 'PermissionRequest':
+    elif record.event_name == 'PermissionRequest' and not claude_question:
         result['_hook_permission_action'] = 'wait'
     elif (record.event_name in {'Stop', 'SubagentStop', 'Interrupt', 'SessionEnd', 'UserPromptSubmit'}
           or (record.event_name != 'Notification' and status['state'] != 'blocked')):

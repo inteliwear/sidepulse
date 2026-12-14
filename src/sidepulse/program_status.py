@@ -228,15 +228,17 @@ def _account_hook_permissions(pending: dict, update: dict, action: str | None) -
         return {}
     if action in {'wait', 'release'}:
         pending = pending.copy()
-        record_id = update['status'].get('id', '')
-        owner = record_id.split('/')[1] if record_id.startswith('agents/') else ''
+        # A resolved Codex decision has no status ID, but retains the hook owner.
+        owner = update.get('context', {}).get('agent_id', '')
         pending.pop(owner, None)
         if action == 'wait' and state == 'blocked':
             if len(pending) >= MAX_SESSIONS:
                 raise StatusError('Too many pending hook permission owners')
-            pending[owner] = (update['status'], update.get('context', {}))
+            pending[owner] = update.copy()
         elif pending and state in {'idle', 'working', 'done'}:
-            update['status'], update['context'] = next(reversed(pending.values()))
+            # Restore private invocation metadata as well as the visible wait.
+            waiting = next(reversed(pending.values()))
+            update.update(waiting, seq=update['seq'], updated_at=update['updated_at'])
     return pending
 
 
@@ -353,34 +355,43 @@ class ProgramState:
             if previous and '_waiting_tool' in previous and report.get('_finished_tool'):
                 # A parallel tool may return while the monitored call is still open.
                 ignored = ignored or report['_finished_tool'] != previous['_waiting_tool']
+            hold_question = False
             if previous is not None and previous['status']['state'] == 'blocked':
-                question_guard = report.get('_question_guard')
-                ignored = ignored or (
-                    guard_kind is not None and previous['status'].get('kind') == guard_kind
-                ) or (
-                    isinstance(question_guard, dict)
-                    and previous['status'].get('kind') == 'question'
-                    and previous.get('context', {}).get('tool_name') == question_guard.get('tool')
-                    and (question_guard.get('release') is not True or (
-                        update.get('context', {}).get('agent_id') is not None
-                        and previous.get('context', {}).get('agent_id') != update['context']['agent_id']
-                    ))
-                ) or (
-                    not suppressed and wait_cleared_at is not None
-                    and previous['updated_at'] > wait_cleared_at
-                )
+                kind = previous['status'].get('kind')
+                if kind == 'question':
+                    guard = report.get('_question_guard')
+                    old_context = previous.get('context', {})
+                    agent = update.get('context', {}).get('agent_id')
+                    same_owner = old_context.get('agent_id') == agent
+                    hold_question = guard_kind == 'question' or (
+                        isinstance(guard, dict)
+                        and ('tool' not in guard or old_context.get('tool_name') == guard['tool'])
+                        and (guard.get('release') is not True or (agent is not None and not same_owner))
+                    )
+                    # A hidden sibling can change its pending permission
+                    # without replacing the question or forwarding an event.
+                    if hold_question and (same_owner or suppressed or action not in {'wait', 'release'}):
+                        ignored = True
+                elif guard_kind is not None and guard_kind == kind:
+                    ignored = True
+                if not suppressed and wait_cleared_at is not None and previous['updated_at'] > wait_cleared_at:
+                    ignored = True
             if herdr_pane:
                 hook_scope = report.get('_hook_scope')
                 if isinstance(hook_scope, str) and hook_scope in self._suppressed:
                     ignored = True
                 if previous and not (previous['status']['state'] == 'done' and now - previous['updated_at'] > 1200000):
                     ignored = ignored or _ignore_pane_update(previous, update)
+            pending = None
             if not ignored:
                 sequence = report.get('seq', update['seq'])
                 if type(sequence) is not int or sequence != update['seq']:
                     raise StatusError('Sequence gap or duplicate; submit without seq locally')
+                # Observe the incoming hook before restoring a sibling's wait.
+                self.codex_approvals.observe(report, update)
                 pending = self._hook_permissions.get(key, {}) if previous is not None else {}
                 pending = _account_hook_permissions(pending, update, action)
+            if not ignored and not hold_question:
                 if t3_scan and (previous is None or previous.get('_t3_scan')):
                     update['_t3_scan'] = True
                 wait = report.get('_tool_wait')
@@ -388,12 +399,12 @@ class ProgramState:
                     update['_waiting_tool'] = identifier(wait.get('call'), 'tool call')
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
-                self.codex_approvals.observe(report, update)
                 self._apply_update('local', update)
                 if suppressed:
                     self._suppressed.add(scope)
                 self._revision += 1
-                # Commit the new owner set only after the visible update was accepted.
+            if pending is not None:
+                # Commit owners only after any visible update was accepted.
                 if pending:
                     self._hook_permissions[key] = pending
                 else:

@@ -159,3 +159,26 @@ def test_oversize_forwarded_status_can_be_retried_without_losing_approval(runtim
     ack = store.submit(stop)
     assert store.pending_events('observer')[-1][1]['status']['state'] == 'done'
     assert store.submit(stop) == ack
+
+
+@pytest.mark.parametrize('provider,tool', [('claude', 'AskUserQuestion'), ('codex', 'request_user_input_async')])
+@pytest.mark.parametrize('stop_child', [True, False])
+def test_parent_question_preserves_only_live_child_permissions(runtime, provider, tool, stop_child):
+    store, _ = runtime
+    child = dict(agent_id='child', tool_name='Bash')
+    if stop_child:
+        store.submit(report('PermissionRequest', provider, **child))
+    store.submit(report('PreToolUse', provider, tool_name=tool))
+    before = store.pending_events('observer')
+    if stop_child:
+        store.submit(report('SubagentStop', provider, agent_id='child'))
+    else:
+        store.submit(report('PermissionRequest', provider, **child))
+    assert store.pending_events('observer') == before
+    store.submit(report('UserPromptSubmit', provider))
+    row, = store.statuses()
+    if stop_child:
+        assert row.mode == AgentMode.WORKING
+    else:
+        assert row.mode == AgentMode.WAITING_FOR_INPUT
+        assert store.pending_events('observer')[-1][1]['context']['agent_id'] == 'child'
