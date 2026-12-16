@@ -27,10 +27,12 @@ def frame(transfer_id: int, name: str, total: int, offset: int, data: bytes) -> 
     if not 1 <= transfer_id <= 0xffffffff or not 1 <= total <= 0xffffffff:
         raise ValueError("transfer ID and total must be nonzero u32 values")
     filename = name.upper().encode("ascii")
-    if filename not in (b"LEDS.LED", b"INIT.LED", b"FIRMWARE.BIN", b"SIDEPULSE_OTA.BIN"):
+    if filename not in (b"LEDS.LED", b"INIT.LED", b"FIRMWARE.BIN", b"SIDEPULSE_OTA.BIN", b"STORAGE.CFG"):
         raise ValueError("unsupported destination")
     if filename in (b"LEDS.LED", b"INIT.LED") and total > 512:
         raise ValueError("LED programs are limited to 512 bytes")
+    if filename == b"STORAGE.CFG" and total > 512:
+        raise ValueError("storage commands are limited to 512 bytes")
     if not 1 <= len(data) <= 512 or not 0 <= offset < total or offset + len(data) > total:
         raise ValueError("invalid chunk range")
     packet = struct.pack(">BIB", 1, transfer_id, len(filename)) + filename
@@ -53,7 +55,7 @@ def decode_status(data: bytes) -> dict:
         raise ValueError("not a READ2ME v1 response; stale cache or firmware without READ2ME")
     if crc16(data[:62]) != struct.unpack_from(">H", data, 62)[0]:
         raise ValueError("torn status response")
-    if data[9] >= len(STATES) or data[10] >= len(ERRORS) or data[11] > 2:
+    if data[9] >= len(STATES) or data[10] >= len(ERRORS) or data[11] > 3:
         raise ValueError("unknown status state, error, or target")
     fields = struct.unpack_from(">8I", data, 12)
     result = dict(zip(("transfer_id", "total", "received", "accepted_chunks", "errors", "symbols", "overflows", "capacity"), fields))
@@ -62,6 +64,12 @@ def decode_status(data: bytes) -> dict:
                   uptime_ms=struct.unpack_from(">I", data, 46)[0],
                   read_requests=struct.unpack_from(">I", data, 50)[0],
                   last_read_lba=struct.unpack_from(">I", data, 54)[0])
+    result['storage_supported'] = data[58] == 1
+    if data[58] == 1:
+        if data[59] > 1 or data[60] > 1:
+            raise ValueError("invalid storage mode")
+        result.update(storage_saved='readonly' if data[59] else 'on',
+                      storage_active='readonly' if data[60] else 'on')
     return result
 
 
@@ -180,7 +188,7 @@ class Channel(_MacFile):
             transfer_id = secrets.randbelow(0xffffffff) + 1
             while transfer_id == initial["transfer_id"]:
                 transfer_id = secrets.randbelow(0xffffffff) + 1
-        target = 0 if name == "LEDS.LED" else 1 if name == "INIT.LED" else 2
+        target = 0 if name == "LEDS.LED" else 1 if name == "INIT.LED" else 3 if name == "STORAGE.CFG" else 2
         def matches(status):
             return (status["transfer_id"] == transfer_id and status["total"] == len(data)
                     and status["target"] == target)

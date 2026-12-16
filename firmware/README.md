@@ -3,6 +3,22 @@
 Firmware ZIP files are organized by version. Download the ZIP for your SidePulse
 model; firmware is specific to each model.
 
+## v1.1.18
+
+| Model | Download |
+| --- | --- |
+| SidePulse Pro | [sidepulse-pro-1.1.18-ota.zip](v1.1.18/sidepulse-pro-1.1.18-ota.zip) |
+
+[SHA-256 checksums](v1.1.18/SHA256SUMS.txt).
+
+### SidePulse Pro
+
+Choose writable or advertised read-only storage with `sidepulse storage on` or
+`sidepulse storage readonly`. The Pro remembers your choice; safely eject and
+reinsert it to apply. Use `sidepulse storage status` to see the saved and active
+settings. Read-only mode advertises the SD flag; firmware still accepts writes
+and erases, and hosts decide whether to mount read-only.
+
 ## v1.1.17
 
 | Model | Download |
