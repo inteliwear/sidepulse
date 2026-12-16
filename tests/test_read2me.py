@@ -39,7 +39,7 @@ class FakeChannel(Channel):
         if offset==len(self.payload):
             self.payload.extend(data);self.s['accepted_chunks']+=1
         else: assert bytes(self.payload[offset:offset+size])==data
-        self.s.update(transfer_id=ident,total=total,received=len(self.payload),target=0 if name==b'LEDS.LED' else 1 if name==b'INIT.LED' else 2,
+        self.s.update(transfer_id=ident,total=total,received=len(self.payload),target=0 if name==b'LEDS.LED' else 1 if name==b'INIT.LED' else 3 if name==b'STORAGE.CFG' else 2,
                       state='DONE' if len(self.payload)==total else 'RECEIVING',error='NONE',payload_crc16=crc16(self.payload))
         if self.bad_crc:self.s['payload_crc16']^=1
         if self.wrong_target:self.s['target']=2
@@ -119,3 +119,39 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):c.probe()
         with patch.object(c,'status',return_value=before),patch('sidepulse._vendor.read2me.time.monotonic',side_effect=[0,2]):
             with self.assertRaises(RuntimeError):c.probe()
+
+
+class StorageProtocolTests(unittest.TestCase):
+    def test_storage_upload_checks_target_and_crc_without_reboot_wait(self):
+        channel = FakeChannel()
+        with patch('sidepulse._vendor.read2me.time.sleep') as sleep:
+            status = channel.upload(b'readonly', 'STORAGE.CFG', transfer_id=42)
+        self.assertEqual(status['target'], 3)
+        self.assertEqual(bytes(channel.payload), b'readonly')
+        sleep.assert_not_called()
+        with self.assertRaises(ValueError):
+            frame(1, 'STORAGE.CFG', 513, 0, b'on')
+        for flags in ({'wrong_target': True}, {'bad_crc': True}, {'reject': True}):
+            with self.assertRaises(RuntimeError):
+                FakeChannel(**flags).upload(b'on', 'STORAGE.CFG', ack_timeout=0, retries=0)
+
+    def test_storage_status_extension_and_invalid_modes(self):
+        raw = bytearray.fromhex(VECTORS['status'])
+        raw[11] = 3
+        for saved, active in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            raw[58:61] = bytes((1, saved, active))
+            raw[62:64] = crc16(raw[:62]).to_bytes(2, 'big')
+            status = decode_status(envelope(raw))
+            self.assertTrue(status['storage_supported'])
+            self.assertEqual(status['storage_saved'], 'readonly' if saved else 'on')
+            self.assertEqual(status['storage_active'], 'readonly' if active else 'on')
+        for offset in (59, 60):
+            raw[58:61] = bytes((1, 0, 0))
+            raw[offset] = 2
+            raw[62:64] = crc16(raw[:62]).to_bytes(2, 'big')
+            with self.assertRaises(ValueError):
+                decode_status(envelope(raw))
+        for extension in (0, 2):
+            raw[58] = extension
+            raw[62:64] = crc16(raw[:62]).to_bytes(2, 'big')
+            self.assertFalse(decode_status(envelope(raw))['storage_supported'])
