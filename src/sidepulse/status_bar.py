@@ -123,12 +123,14 @@ from .install import (
     configure_antigravity_hooks,
     install_claude_hooks,
     install_codex_hooks,
+    install_copilot_hooks,
     install_cursor_hooks,
     install_grok_hooks,
     install_junie_hooks,
     install_opencode_plugin,
     uninstall_claude_hooks,
     uninstall_codex_hooks,
+    uninstall_copilot_hooks,
     uninstall_cursor_hooks,
     uninstall_grok_hooks,
     uninstall_junie_hooks,
@@ -163,6 +165,7 @@ from .providers import (
     detect_antigravity_config,
     detect_claude_config,
     detect_codex_config,
+    detect_copilot_config,
     detect_cursor_config,
     detect_grok_config,
     detect_junie_config,
@@ -410,7 +413,7 @@ SIDEPULSE_NOTCH_FEATURE_ENABLED = True
 STATUS_BAR_MAX_LINES_PER_SOURCE = 500
 SETTINGS_WINDOW_WIDTH = 680
 SETTINGS_WINDOW_HEIGHT = 560
-SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 80
+SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 106
 SETTINGS_ANIMATIONS_WINDOW_WIDTH = 720
 SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 500
 SETTINGS_TAB_Y = 44
@@ -965,6 +968,14 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def openSetup_(self, _sender):
         self.show_setup_window()
+
+    @objc.IBAction
+    def installCopilotHooks_(self, _sender):
+        self.update_hooks("copilot", install=True)
+
+    @objc.IBAction
+    def uninstallCopilotHooks_(self, _sender):
+        self.update_hooks("copilot", install=False)
 
     @objc.IBAction
     def runFirstLaunchSetup_(self, _sender):
@@ -1746,6 +1757,10 @@ class StatusBarController(NSObject):
             hook_status_text(detect_antigravity_config()),
         )
         junie = detect_junie_config()
+        set_field_value(
+            self.settings_fields.get("copilot_hook_status"),
+            hook_status_text(detect_copilot_config()),
+        )
         opencode = detect_opencode_config()
         self.refresh_t3_monitoring()
         set_field_value(
@@ -1988,6 +2003,8 @@ class StatusBarController(NSObject):
                 result = install_junie_hooks()
             elif provider == "junie":
                 result = uninstall_junie_hooks()
+            elif provider == "copilot":
+                result = install_copilot_hooks() if install else uninstall_copilot_hooks()
             elif provider == "opencode":
                 result = install_opencode_plugin() if install else uninstall_opencode_plugin()
             else:
@@ -4369,7 +4386,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     secondary_action_x = 500
     value_width = primary_action_x - value_x - 5
 
-    add_label(agents_tab, "Agent Integrations", section_x, 504, 240, 24)
+    add_label(agents_tab, "Agent Integrations", section_x, 530, 240, 24)
 
     def add_hook_row(
         title: str,
@@ -4404,6 +4421,9 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         )
         return status
 
+    copilot_status = add_hook_row(
+        "Copilot", 496, "installCopilotHooks:", "uninstallCopilotHooks:"
+    )
     codex_status = add_hook_row(
         "Codex", 470, "installCodexHooks:", "uninstallCodexHooks:"
     )
@@ -4723,6 +4743,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "cursor_hook_status": cursor_status,
         "antigravity_hook_status": antigravity_status,
         "junie_hook_status": junie_status,
+        "copilot_hook_status": copilot_status,
         "opencode_hook_status": opencode_status,
         "herdr_hook_status": herdr_status,
         "t3code_status": t3code_status,
@@ -6082,6 +6103,7 @@ _BUILTIN_PROVIDER_BADGES = {
     "claude": ("CL", (0.65, 0.31, 0.21)),
     "grok": ("G", (0.05, 0.055, 0.065)),
     "cursor": ("CU", (0.23, 0.27, 0.34)),
+    "copilot": ("CP", (0.22, 0.33, 0.66)),
     "junie": ("J", (0.36, 0.24, 0.70)),
     "opencode": ("OC", (0.18, 0.36, 0.58)),
 }

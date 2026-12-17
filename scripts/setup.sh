@@ -26,7 +26,7 @@ INSTALL_ROOT=${SIDEPULSE_INSTALL_ROOT:-"$HOME/.local/share/sidepulse"}
 VENV=$INSTALL_ROOT/venv
 BIN_DIR=${SIDEPULSE_BIN_DIR:-"$HOME/.local/bin"}
 PLATFORM=$(uname -s)
-hook_agents='codex claude grok cursor junie antigravity opencode'
+hook_agents='codex claude grok cursor junie antigravity copilot opencode'
 default_agents="$hook_agents t3code"
 AGENTS="$hook_agents herdr t3code"
 MAC_COMPONENTS='sd-eject-guard status-bar'
@@ -103,6 +103,7 @@ draw_group() {
             cursor) label='Cursor' ;;
             antigravity) label='Antigravity' ;;
             junie) label='Junie' ;;
+            copilot) label='GitHub Copilot' ;;
             opencode) label='OpenCode' ;;
             herdr) label='Herdr' ;;
             t3code) label='T3 Code' ;;

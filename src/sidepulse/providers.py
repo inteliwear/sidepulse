@@ -94,7 +94,15 @@ JUNIE_MONITOR_EVENTS = tuple(
 
 ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop")
 
-LOG_HOOK_PROVIDERS = ("codex", "claude", "grok", "cursor", "junie", "antigravity")
+# permissionRequest precedes automatic approval rules. Only actual prompt
+# notifications and question tools should put Copilot in the waiting state.
+COPILOT_EVENTS = (
+    "sessionStart", "sessionEnd", "userPromptSubmitted", "preToolUse",
+    "postToolUse", "postToolUseFailure", "agentStop", "errorOccurred",
+    "notification", "preCompact",
+)
+
+LOG_HOOK_PROVIDERS = ("codex", "claude", "grok", "cursor", "junie", "antigravity", "copilot")
 HOOK_PROVIDERS = (*LOG_HOOK_PROVIDERS, "opencode", "herdr")
 AGENT_INTEGRATIONS = (*HOOK_PROVIDERS, "t3code")
 OPENCODE_PLUGIN_MARKER = "// Managed by SidePulse: `sidepulse setup` replaces this file and"
@@ -163,6 +171,7 @@ def detect_provider_configs(home: Path | None = None) -> list[ProviderConfig]:
         detect_cursor_config(home),
         detect_junie_config(home),
         detect_antigravity_config(home),
+        detect_copilot_config(home),
         detect_opencode_config(home),
         detect_herdr_config(home),
     ]
@@ -413,6 +422,62 @@ def default_junie_hook_config_path(home: Path | None = None) -> Path:
     return base / ".junie" / "config.json"
 
 
+def default_copilot_hook_config_path(home: Path | None = None) -> Path:
+    configured_home = os.environ.get("COPILOT_HOME") if home is None else None
+    base = Path(configured_home).expanduser() if configured_home else (home or Path.home()) / ".copilot"
+    return base / "hooks" / "sidepulse.json"
+
+
+def copilot_observer_command(entry: Any) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    command = entry.get("bash") or entry.get("powershell") or entry.get("command")
+    if not isinstance(command, str):
+        return None
+    decoded = observer_script(command)
+    if decoded != command:
+        return command if "'--provider' 'copilot'" in decoded else None
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if parts[2:4] != ["--provider", "copilot"]:
+        return None
+    if Path(parts[1]).parts[-2:] == ("sidepulse", "hook_entry.py"):
+        return command
+    if parts[1] == "hook-log" and Path(parts[0]).name.lower() in {"sidepulse", "agent-monitor"}:
+        return command
+    return None
+
+
+def detect_copilot_config(home: Path | None = None) -> ProviderConfig:
+    config_path = default_copilot_hook_config_path(home)
+    if not config_path.exists():
+        return ProviderConfig("copilot", config_path, False, False, (), ())
+    try:
+        data = json.loads(config_path.read_text())
+        if not isinstance(data, dict) or data.get("version", 1) != 1:
+            return ProviderConfig("copilot", config_path, True, False, (), ())
+        hooks = data.get("hooks", {})
+        settings_path = config_path.parent.parent / "settings.json"
+        settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
+        disabled = data.get("disableAllHooks", False) or settings.get("disableAllHooks", False)
+    except (OSError, ValueError, AttributeError):
+        return ProviderConfig("copilot", config_path, True, False, (), ())
+    events: list[str] = []
+    paths: list[Path] = []
+    if isinstance(hooks, dict):
+        for name, entries in hooks.items():
+            if name not in COPILOT_EVENTS or not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if command := copilot_observer_command(entry):
+                    events.append(name)
+                    paths.extend(extract_log_paths_from_command(command))
+    return ProviderConfig("copilot", config_path, True, bool(events) and not disabled,
+                          tuple(sorted(set(events))), _dedupe_paths(paths))
+
+
 def detect_junie_config(home: Path | None = None) -> ProviderConfig:
     config_path = default_junie_hook_config_path(home)
     if not config_path.exists():
@@ -526,6 +591,8 @@ def detect_log_path(provider: str, home: Path | None = None) -> Path:
         config = detect_antigravity_config(home)
     elif provider == "junie":
         config = detect_junie_config(home)
+    elif provider == "copilot":
+        config = detect_copilot_config(home)
     else:
         config = ProviderConfig(provider, default_log_path(provider, home), False, False, (), ())
     if config.log_paths:
