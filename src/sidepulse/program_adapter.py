@@ -119,6 +119,8 @@ def hook_report(provider: str, line: dict) -> dict | None:
     if status['state'] == 'blocked':
         permission = not claude_question and ('permission' in record.event_name.lower() or (
             provider == 'antigravity' and record.tool_name == 'ask_permission'
+        ) or (
+            provider == 'copilot' and record.raw.get('notification_type') == 'permission_prompt'
         ))
         status['kind'] = 'permission' if permission else 'question'
     message = interpreted.message
