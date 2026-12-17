@@ -1392,6 +1392,61 @@ class WindowBuildTests(StatusBarTestCase):
                 self.controller.agent_animation_editor_window.orderOut_(None)
             self.controller.settings = original_settings
 
+    def test_saving_edited_custom_animation_persists_updated_program_to_disk(self):
+        original_settings = self.controller.settings
+        original_profile_id = self.controller.selected_agent_animation_profile_id
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            custom_id = "custom:working"
+            initial = (
+                original_settings.with_custom_agent_animation(
+                    custom_id,
+                    name="Working",
+                    program="#00E5FF 500ms pulse\nrepeat",
+                ).with_agent_animation(AgentMode.WORKING, custom_id)
+            )
+            sb.save_settings(initial, settings_path)
+            self.controller.settings = sb.load_settings(settings_path)
+            try:
+                self.controller.show_agent_animation_editor(
+                    AgentMode.WORKING.value,
+                    edit_selected=True,
+                )
+                rainbow_program = "#FF0000 300ms\n#00FF00 300ms\n#0000FF 300ms\nrepeat"
+                sb.set_field_value(
+                    self.controller.agent_animation_editor_name,
+                    "Working Rainbow",
+                )
+                sb.set_text_control_value(
+                    self.controller.agent_animation_editor_program,
+                    rainbow_program,
+                )
+                real_save_settings = sb.save_settings
+                with (
+                    patch.object(
+                        sb,
+                        "save_settings",
+                        side_effect=lambda s: real_save_settings(s, settings_path),
+                    ),
+                    patch.object(self.controller, "refresh_"),
+                ):
+                    self.controller.save_custom_agent_animation()
+
+                reloaded = sb.load_settings(settings_path)
+                self.assertEqual(
+                    reloaded.custom_agent_animations[custom_id].name,
+                    "Working Rainbow",
+                )
+                self.assertEqual(
+                    reloaded.agent_animation(AgentMode.WORKING).custom_program,
+                    rainbow_program,
+                )
+            finally:
+                if self.controller.agent_animation_editor_window is not None:
+                    self.controller.agent_animation_editor_window.orderOut_(None)
+                self.controller.settings = original_settings
+                self.controller.selected_agent_animation_profile_id = original_profile_id
+
     def test_custom_editor_device_preview_applies_device_brightness(self):
         device = sb.StatusBarDevice(
             device_id="sidepulse",

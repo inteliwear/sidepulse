@@ -779,10 +779,16 @@ class AgentMonitorSettings:
         if not clean_name:
             raise ValueError("Custom animation name is required.")
         animations = dict(self.custom_agent_animations)
+        existing = animations.get(animation_id)
+        file_name = (
+            existing.file_name
+            if existing is not None and existing.file_name
+            else custom_agent_animation_file_name(animation_id)
+        )
         animations[animation_id] = CustomAgentAnimation(
             clean_name,
             str(program),
-            custom_agent_animation_file_name(animation_id),
+            file_name,
         )
         return replace(self, custom_agent_animations=animations)
 
@@ -1122,11 +1128,13 @@ def save_settings(
                 animation_id
             )
             animation_path = animation_dir / file_name
-            if not animation_path.exists():
-                animation_path.write_text(
-                    normalize_animation_file_program(animation.program) + "\n",
-                    encoding="utf-8",
-                )
+            content = normalize_animation_file_program(animation.program) + "\n"
+            try:
+                existing_content = animation_path.read_text(encoding="utf-8")
+            except OSError:
+                existing_content = None
+            if existing_content != content:
+                animation_path.write_text(content, encoding="utf-8")
     target.write_text(json.dumps(settings.to_dict(), indent=2, sort_keys=True) + "\n")
     return target
 
