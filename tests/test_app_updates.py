@@ -96,3 +96,18 @@ def test_build_date_is_the_recorded_timestamp_not_today():
     expected = datetime.fromisoformat(recorded).astimezone().strftime('%Y-%m-%d %H:%M %Z')
     assert BuildInfo('1.0', '', recorded).date_label() == 'Built ' + expected
     assert BuildInfo('1.0', '', '').date_label() == 'Build date unavailable'
+
+
+def test_update_preferences_default_on_and_round_trip_independently(tmp_path):
+    """Existing installations retain both checks until the user opts out."""
+    from dataclasses import replace
+    from sidepulse.settings import load_settings, save_settings
+
+    path = tmp_path / 'settings.json'
+    path.write_text('{}')
+    settings = load_settings(path)
+    assert settings.check_app_updates and settings.check_firmware_updates
+    for app, firmware in [(False, True), (True, False), (False, False)]:
+        save_settings(replace(settings, check_app_updates=app, check_firmware_updates=firmware), path)
+        saved = load_settings(path)
+        assert (saved.check_app_updates, saved.check_firmware_updates) == (app, firmware)

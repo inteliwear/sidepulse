@@ -687,7 +687,7 @@ class StatusBarController(NSObject):
 
     def read_firmware_worker(self, roots) -> None:
         try:
-            statuses = self.firmware_reader.read(roots)
+            statuses = self.firmware_reader.read(roots, check_updates=self.settings.check_firmware_updates)
         except Exception as exc:
             statuses = {root: FirmwareStatus(error=str(exc)) for root in roots}
         self.performSelectorOnMainThread_withObject_waitUntilDone_(
@@ -927,6 +927,20 @@ class StatusBarController(NSObject):
             self.status_item.setVisible_(settings.show_menu_bar_icon)
         self.update_status_icon_animation()
         self.refresh_settings_window()
+
+    @objc.IBAction
+    def setUpdateChecks_(self, _sender):
+        """Apply changes without restarting the service or reconnecting the device."""
+        settings = replace(
+            self.settings,
+            check_app_updates=checkbox_is_on(self.settings_buttons["check_app_updates"]),
+            check_firmware_updates=checkbox_is_on(self.settings_buttons["check_firmware_updates"]),
+        )
+        save_settings(settings)
+        if settings.check_firmware_updates != self.settings.check_firmware_updates:
+            self.firmware_roots = ()
+        self.settings = settings
+        self.refresh_(None)
 
     @objc.IBAction
     def saveDarkHours_(self, _sender):
@@ -1724,6 +1738,9 @@ class StatusBarController(NSObject):
     def refresh_settings_window(self) -> None:
         if self.settings_window is None:
             return
+
+        for key in ("check_app_updates", "check_firmware_updates"):
+            set_checkbox_state(self.settings_buttons.get(key), getattr(self.settings, key))
 
         if controls := self.settings_fields.get("dark_hours"):
             refresh_dark_hours_controls(controls, self.settings.dark_hours)
@@ -3294,7 +3311,8 @@ def add_app_info(menu, target):
     except ValueError:
         pass
     status = getattr(getattr(target, 'monitor', None), 'runtime', {}).get('app_update', {}).get('status', 'not_checked')
-    labels = {'current': 'Up to date with GitHub main', 'available': 'Update available from GitHub main…',
+    labels = {'disabled': 'Automatic app update checks are off',
+              'current': 'Up to date with GitHub main', 'available': 'Update available from GitHub main…',
               'checking': 'Checking GitHub main…', 'unavailable': 'Could not check GitHub main',
               'not_checked': 'GitHub main check pending'}
     if status == 'available':
@@ -3401,6 +3419,8 @@ def build_device_menu_item(device: StatusBarDevice, target: StatusBarController)
                 entry = disabled_menu_item(message[0])
                 entry.setToolTip_(message[1])
                 submenu.addItem_(entry)
+            elif not target.settings.check_firmware_updates:
+                submenu.addItem_(disabled_menu_item("Firmware update checks off"))
             elif status is not None and status.error:
                 entry = disabled_menu_item("Firmware update check unavailable")
                 entry.setToolTip_(status.error)
@@ -4644,16 +4664,24 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         field.setTarget_(target)
         field.setAction_("saveAgentListTiming:")
         field.cell().setSendsActionOnEndEditing_(True)
-    add_separator(behavior_tab, 24, 140, tab_width - 48)
     battery_power_preview = add_checkbox(
         behavior_tab,
         "Show battery for 7s on plug/unplug",
         32,
-        106,
+        152,
         320,
         24,
         target,
         "setBatteryPowerPreviewFromCheckbox:",
+    )
+    add_separator(behavior_tab, 24, 140, tab_width - 48)
+    check_app_updates = add_checkbox(
+        behavior_tab, "Check GitHub for app updates", 32, 106, 280, 24,
+        target, "setUpdateChecks:",
+    )
+    check_firmware_updates = add_checkbox(
+        behavior_tab, "Check GitHub for firmware updates", 324, 106, 300, 24,
+        target, "setUpdateChecks:",
     )
     add_separator(behavior_tab, 24, 96, tab_width - 48)
     show_menu_bar_icon = add_checkbox(
@@ -4759,6 +4787,8 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     }
     target.settings_buttons = {
         "show_menu_bar_icon": show_menu_bar_icon,
+        "check_app_updates": check_app_updates,
+        "check_firmware_updates": check_firmware_updates,
         "hide_sessions_on_exit": hide_sessions_on_exit,
         "codex_transcripts": codex_transcripts,
         "claude_transcripts": claude_transcripts,
