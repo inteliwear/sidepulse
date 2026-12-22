@@ -151,3 +151,47 @@ def test_question_arriving_during_database_read_wins(runtime, monkeypatch):
     row, = state.statuses()
     assert row.mode.value == 'waiting_for_input'
     assert row.tool_name == 'request_user_input_async'
+
+
+def test_sibling_stop_cannot_restore_resolved_permission(runtime):
+    state, db = runtime
+    emit(state, 'PreToolUse', 'call')
+    emit(state, 'PermissionRequest')
+    decision(db)
+    state.codex_approvals.poll(state)
+    assert state.statuses()[0].event_name == 'PermissionResolved'
+    state.submit(hook_report('codex', {'hook_event_name': 'SubagentStop',
+                                      'session_id': 'session', 'agent_id': 'child'}))
+    assert state.statuses()[0].mode.value == 'completed'
+
+
+def test_restored_parent_keeps_original_decision_time_and_call(runtime):
+    state, db = runtime
+    emit(state, 'PreToolUse', 'call')
+    emit(state, 'PermissionRequest')
+    decision(db)
+    state.submit(hook_report('codex', {'hook_event_name': 'SubagentStop',
+                                      'session_id': 'session', 'agent_id': 'child'}),
+                 observed_at=102_000)
+    state.codex_approvals.poll(state)
+    assert state.statuses()[0].event_name == 'PermissionResolved'
+
+
+def test_overlapping_approvals_resolve_only_the_matched_owner(runtime):
+    state, db = runtime
+    emit(state, 'PreToolUse', 'call')
+    emit(state, 'PermissionRequest')
+    child = {'session_id': 'session', 'agent_id': 'child', 'turn_id': 'turn',
+             'tool_name': 'Bash', 'tool_input': {'command': 'sleep 5'}}
+    state.submit(hook_report('codex', {**child, 'hook_event_name': 'PreToolUse',
+                                      'tool_use_id': 'child-call'}), observed_at=101_000)
+    state.submit(hook_report('codex', {**child, 'hook_event_name': 'PermissionRequest'}),
+                 observed_at=102_000)
+    decision(db, call='child-call', seconds=103)
+    state.codex_approvals.poll(state)
+    row, = state.statuses()
+    assert row.mode.value == 'waiting_for_input'
+    assert 'agent_id' not in state.pending_events('observer')[-1][1]['context']
+    decision(db, seconds=104)
+    state.codex_approvals.poll(state)
+    assert state.statuses()[0].event_name == 'PermissionResolved'
