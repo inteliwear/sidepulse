@@ -8,7 +8,9 @@ signals.
 
 | <img src="https://raw.githubusercontent.com/inteliwear/sidepulse/main/media/sidepulse-pro.jpg" alt="SidePulse Pro glowing pink in a MacBook Pro SD card slot" width="400"> | <img src="https://raw.githubusercontent.com/inteliwear/sidepulse/main/media/sidepulse-dot.jpg" alt="SidePulse Dot glowing green in a MacBook USB-C port" width="400"> |
 |:---:|:---:|
-| **SidePulse Pro** — eight-LED SD card device for MacBook Pro. | **SidePulse Dot** — tiny two-LED USB-C device. |
+| **SidePulse Pro** — eight-LED SD card device for MacBook Pro. | **SidePulse Dot** — tiny two-LED USB-C device. [Get the iPhone app][ios-app] |
+
+[ios-app]: https://apps.apple.com/app/sidepulse-dot/id6783052325
 
 Agent status, at a glance:
 
@@ -397,6 +399,8 @@ are limited to 512 bytes and 20 lines. It writes the existing file's first data
 sector and updates its directory size, preserving its FAT allocation.
 
 ### Link an iPhone or Android phone
+
+On iPhone, install [SidePulse Dot from the App Store][ios-app] before pairing.
 
 Both apps can scan the QR code from `sidepulse link`, or you can paste the
 complete push token shown by the app. Android tokens use

@@ -706,6 +706,7 @@ def cmd_sidepulse_link(args: argparse.Namespace) -> int:
         )
         print()
     print("Link your iPhone or Android phone")
+    print("SidePulse Dot for iPhone: https://apps.apple.com/app/sidepulse-dot/id6783052325")
     print()
     print("Scan this QR code with your phone:")
     print()
