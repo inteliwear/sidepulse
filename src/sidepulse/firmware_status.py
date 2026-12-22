@@ -16,9 +16,10 @@ class FirmwareStatus:
 
     @property
     def outdated(self) -> bool:
-        if self.device is None or self.latest is None:
+        if self.device is None or self.latest is None or self.error:
             return False
         try:
+            self.device.target.check_supported()
             return firmware.version_key(self.device.version) < firmware.version_key(self.latest)
         except firmware.FirmwareError:
             return False
@@ -28,22 +29,26 @@ class FirmwareStatusReader:
     """Read devices afresh; cache successful release checks for six hours."""
 
     def __init__(self):
-        self.latest: dict[str, str] = {}
+        self.latest: dict[firmware.FirmwareTarget, str] = {}
         self.error = ""
         self.retry_at = 0.0
-        self.products: set[str] = set()
+        self.targets: set[firmware.FirmwareTarget] = set()
 
     def read(self, roots: tuple[Path, ...]) -> dict[Path, FirmwareStatus]:
         result = {}
+        targets = set()
         for root in roots:
+            device = None
             try:
-                result[root] = FirmwareStatus(device=firmware.read_device(root))
+                device = firmware.read_device(root)
+                device.target.check_supported()
+                targets.add(device.target)
+                result[root] = FirmwareStatus(device=device)
             except (firmware.FirmwareError, OSError) as exc:
-                result[root] = FirmwareStatus(error=str(exc))
-        products = {status.device.product for status in result.values() if status.device}
-        if products and (not products <= self.products or time.monotonic() >= self.retry_at):
+                result[root] = FirmwareStatus(device=device, error=str(exc))
+        if targets and (not targets <= self.targets or time.monotonic() >= self.retry_at):
             try:
-                self.latest = firmware.latest_versions(products)
+                self.latest = firmware.latest_versions(targets)
                 self.error = ""
                 delay = 6 * 60 * 60
             except (firmware.FirmwareError, OSError) as exc:
@@ -51,14 +56,14 @@ class FirmwareStatusReader:
                 self.latest = {}
                 self.error = str(exc)
                 delay = 5 * 60
-            self.products = products
+            self.targets = targets
             self.retry_at = time.monotonic() + delay
         statuses = {}
         for root, status in result.items():
-            latest = self.latest.get(status.device.product) if status.device else None
+            latest = self.latest.get(status.device.target) if status.device else None
             error = status.error or self.error
             if status.device and latest is None and not error:
-                error = "No release available"
+                error = f"No release available for {status.device.target.name}."
             statuses[root] = FirmwareStatus(
                 device=status.device,
                 latest=latest,
@@ -73,7 +78,8 @@ def install_update(device: firmware.FirmwareDevice, version: str) -> None:
         raise firmware.FirmwareError("The connected device changed. Check for updates again.")
     if firmware.version_key(version) <= firmware.version_key(device.version):
         raise firmware.FirmwareError("This firmware is no longer newer than the installed version.")
-    package = firmware.load_package(device.product, version, None)
-    if package.product != device.product or package.version != firmware.normalize_version(version):
+    package = firmware.load_package(device.target, version, None)
+    package.check_target(device.target)
+    if package.version != firmware.normalize_version(version):
         raise firmware.FirmwareError("The firmware package does not match the selected update.")
     firmware.write_firmware(device, package)

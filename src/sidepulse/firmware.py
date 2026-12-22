@@ -29,9 +29,61 @@ PRODUCT_NAMES = {"dot": "SidePulse Dot", "pro": "SidePulse Pro"}
 USB_DEVICE_ROOT = Path("/dev/sidepulse-usb")
 PACKAGE_FILES = {"FIRMWARE.BIN", "README.txt", "RELEASE_NOTES.txt", "SHA256SUMS.txt"}
 
+# These production builds predate dual-revision releases. Older Dots don't
+# answer USB device-info. A version alone cannot identify a board revision.
+LEGACY_REV2_BUILDS = {
+    # app_version, app_git, app_build from the Dot production manifests
+    ("1.0.0", "0f4011cb5d35", "2026-08-05T22:44:12Z"),
+    ("1.0.2", "6378ab999ab0", "2026-08-05T23:25:42Z"),
+    ("1.0.4", "bedb63ebd0bf", "2026-08-19T20:08:39Z"),
+    ("1.0.5", "8ec26860bc91", "2026-09-29T07:59:01Z"),
+    ("1.1.0", "8b0b76875ef9", "2026-09-29T17:40:50Z"),
+    ("1.1.14", "1e20afc0965f", "2026-09-30T17:27:03Z"),
+    ("1.1.17", "8fe3e5b3f168", "2026-11-22T20:18:07Z"),
+}
+# Only these exact published ZIPs are known rev2 despite their unsuffixed names.
+LEGACY_REV2_ZIPS = {
+    "1.1.0": "0e7325cacfa08a30cced5d0250ab3032e4c4b2b615dc3a09acb99f6021627761",
+    "1.1.14": "1d82c907dfb945f8714e9021afaf793a161eff13182967bcc5d63ebbc212cdb7",
+    "1.1.17": "52897608decf9fec79e7f4a89affa4359df070a6d7f653cfa379ee3004a59130",
+}
+
 
 class FirmwareError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class FirmwareTarget:
+    product: str
+    board_revision: int | None = None
+
+    @property
+    def name(self) -> str:
+        model = PRODUCT_NAMES[self.product]
+        if self.product != "dot":
+            return model
+        revision = f"rev{self.board_revision}" if self.board_revision is not None else "(revision unknown)"
+        return f"{model} {revision}"
+
+    def check_supported(self) -> None:
+        if self.product == "dot":
+            if self.board_revision is None:
+                raise FirmwareError("Cannot verify the Dot hardware revision. Check the USB connection before updating.")
+            if self.board_revision not in (2, 5):
+                raise FirmwareError(f"Firmware updates are unsupported for {self.name}.")
+
+    def package_name(self, release: str, checksums: dict[str, str]) -> str | None:
+        self.check_supported()
+        suffix = f"-rev{self.board_revision}" if self.product == "dot" else ""
+        name = f"sidepulse-{self.product}-{release}{suffix}-ota.zip"
+        if name in checksums:
+            return name
+        if self.product == "dot" and self.board_revision == 2:
+            legacy = f"sidepulse-dot-{release}-ota.zip"
+            if legacy in checksums and checksums[legacy] == LEGACY_REV2_ZIPS.get(release):
+                return legacy
+        return None
 
 
 @dataclass(frozen=True)
@@ -40,10 +92,15 @@ class FirmwareDevice:
     product: str
     version: str
     serial: str
+    board_revision: int | None = None
 
     @property
     def name(self) -> str:
         return PRODUCT_NAMES[self.product]
+
+    @property
+    def target(self) -> FirmwareTarget:
+        return FirmwareTarget(self.product, self.board_revision)
 
 
 @dataclass(frozen=True)
@@ -51,6 +108,13 @@ class FirmwarePackage:
     product: str
     version: str
     payload: bytes
+    board_revision: int | None = None
+
+    def check_target(self, target: FirmwareTarget) -> None:
+        target.check_supported()
+        packaged = FirmwareTarget(self.product, self.board_revision)
+        if packaged != target:
+            raise FirmwareError(f"The firmware package for {packaged.name} does not match {target.name}.")
 
 
 def normalize_version(value: str) -> str:
@@ -82,14 +146,56 @@ def read_usb_device(bus: int, address: int) -> FirmwareDevice:
             info = device.info()
     except (ImportError, OSError, ValueError, RuntimeError) as exc:
         raise FirmwareError(f"Could not read Dot firmware over USB: {exc}") from exc
-    return FirmwareDevice(root, "dot", info["version"], info["serial"])
+    return FirmwareDevice(root, "dot", info["version"], info["serial"], info["board_revision"])
 
 
 def find_usb_devices() -> list[FirmwareDevice]:
     from .usb_discovery import dots
 
-    return [FirmwareDevice(info['root'], "dot", info['version'], info['serial'])
+    return [FirmwareDevice(info['root'], "dot", info['version'], info['serial'], info['board_revision'])
             for info in dots(force=True) if info.get('storage_active') is False]
+
+
+def _mounted_dot_revision(root: Path, fields: dict[str, str]) -> int | None:
+    from . import usb_control
+    from .readonly_control import usb_address_for_volume
+
+    serial = fields.get("serial", "unassigned")
+    version = fields.get("app_version", "unknown")
+    revisions = set()
+    if "board_revision" in fields:
+        value = fields["board_revision"]
+        if not re.fullmatch(r"[0-9]{1,3}", value):
+            return None
+        revisions.add(int(value))
+    if (version, fields.get("app_git"), fields.get("app_build")) in LEGACY_REV2_BUILDS:
+        revisions.add(2)
+
+    # Current production STATUS.TXT omits the board revision. Probe the
+    # selected drive afresh, including on the last identity check before copy.
+    try:
+        bus, address = usb_address_for_volume(root)
+        with usb_control.Device(bus=bus, address=address) as usb:
+            info = usb.info()
+    except (ImportError, OSError, RuntimeError, SubprocessError):
+        # Legacy firmware stalls device-info. Windows also lacks the
+        # volume-to-USB mapping, so require a unique production serial there.
+        info = None
+        if sys.platform == "win32" and re.fullmatch(r"SPD-[0-9]+", serial):
+            from .usb_discovery import dots
+
+            matches = [dot for dot in dots(force=True) if dot["serial"] == serial]
+            if len(matches) > 1:
+                return None
+            if matches:
+                info = matches[0]
+    except ValueError:
+        return None
+    if info is not None:
+        if (info["serial"], info["version"]) != (serial, version) or not info["storage_active"]:
+            return None
+        revisions.add(info["board_revision"])
+    return revisions.pop() if len(revisions) == 1 else None
 
 
 def read_device(root: Path) -> FirmwareDevice:
@@ -105,7 +211,9 @@ def read_device(root: Path) -> FirmwareDevice:
     fields = {}
     for line in text.replace("\x00", "").splitlines():
         parts = line.strip().split(None, 1)
-        if len(parts) == 2:
+        if parts and parts[0] in ("board_revision", "board_rev"):
+            fields["board_revision"] = parts[1] if len(parts) == 2 and "board_revision" not in fields else ""
+        elif len(parts) == 2:
             fields[parts[0]] = parts[1]
     dot = "app_version" in fields or ("app_build" in fields and "fw_state" in fields)
     pro = "release_version" in fields or ("firmware_version" in fields and "firmware_slot" in fields)
@@ -113,7 +221,8 @@ def read_device(root: Path) -> FirmwareDevice:
         raise FirmwareError(f"Cannot identify a SidePulse Dot or Pro from {root / 'STATUS.TXT'}.")
     product = "dot" if dot else "pro"
     version = fields.get("app_version" if dot else "release_version", "unknown")
-    return FirmwareDevice(root, product, version, fields.get("serial", "unassigned"))
+    revision = _mounted_dot_revision(root, fields) if dot else None
+    return FirmwareDevice(root, product, version, fields.get("serial", "unassigned"), revision)
 
 
 def find_devices(device_path: Path | None) -> list[FirmwareDevice]:
@@ -160,16 +269,16 @@ def published_versions() -> list[str]:
     return sorted(set(versions), key=version_key, reverse=True)
 
 
-def latest_versions(products: set[str]) -> dict[str, str]:
-    """Find the latest release for each model without downloading OTA images."""
-    remaining = set(products)
+def latest_versions(targets: set[FirmwareTarget]) -> dict[FirmwareTarget, str]:
+    """Find the latest compatible releases without downloading OTA images."""
+    remaining = set(targets)
     result = {}
     for release in published_versions():
         checksums = parse_checksums(download(f"{DOWNLOAD_ROOT}/v{release}/SHA256SUMS.txt", limit=65536))
-        for product in tuple(remaining):
-            if f"sidepulse-{product}-{release}-ota.zip" in checksums:
-                result[product] = release
-                remaining.remove(product)
+        for target in tuple(remaining):
+            if target.package_name(release, checksums):
+                result[target] = release
+                remaining.remove(target)
         if not remaining:
             break
     return result
@@ -197,10 +306,10 @@ def verify_checksum(data: bytes, expected: str | None, name: str) -> None:
 
 
 def read_package(data: bytes, filename: str) -> FirmwarePackage:
-    match = re.fullmatch(r"sidepulse-(dot|pro)-(\d+\.\d+\.\d+)-ota\.zip", filename)
-    if not match:
-        raise FirmwareError("Use a customer OTA ZIP named sidepulse-dot-VERSION-ota.zip or sidepulse-pro-VERSION-ota.zip.")
-    product, version = match.groups()
+    match = re.fullmatch(r"sidepulse-(dot|pro)-(\d+\.\d+\.\d+)(?:-rev([25]))?-ota\.zip", filename)
+    if not match or (match[1] == "pro" and match[3]):
+        raise FirmwareError("Use a customer OTA ZIP for SidePulse Dot rev2, Dot rev5 or Pro.")
+    product, version, revision = match.groups()
     if len(data) > MAX_PACKAGE_BYTES:
         raise FirmwareError("Firmware package exceeds the size limit.")
     try:
@@ -220,30 +329,45 @@ def read_package(data: bytes, filename: str) -> FirmwarePackage:
     for name, digest in checksums.items():
         verify_checksum(contents[name], digest, name)
     title = f"{PRODUCT_NAMES[product]} firmware update - version {version}"
-    if contents["README.txt"].splitlines()[:1] != [title.encode()]:
+    readme = contents["README.txt"].splitlines()
+    if readme[:1] != [title.encode()]:
         raise FirmwareError("Firmware package model or version does not match its filename.")
+    board_revision = None
+    if product == "dot":
+        if revision:
+            notes = [line for line in readme if b"hardware revision" in line.lower()]
+            if notes != [f"For Dot hardware revision {revision} only.".encode()]:
+                raise FirmwareError("Dot hardware revision missing from README.txt or inconsistent with the ZIP name.")
+            board_revision = int(revision)
+        elif hashlib.sha256(data).hexdigest() == LEGACY_REV2_ZIPS.get(version):
+            board_revision = 2
+        else:
+            raise FirmwareError("Cannot verify the hardware revision of this Dot ZIP. Use a rev2 or rev5 package.")
     if not contents["FIRMWARE.BIN"]:
         raise FirmwareError("Firmware image is empty.")
-    return FirmwarePackage(product, version, contents["FIRMWARE.BIN"])
+    return FirmwarePackage(product, version, contents["FIRMWARE.BIN"], board_revision)
 
 
-def load_package(product: str, version: str | None, path: Path | None) -> FirmwarePackage:
+def load_package(target: FirmwareTarget, version: str | None, path: Path | None) -> FirmwarePackage:
+    target.check_supported()
     if path is not None:
         path = path.expanduser()
         with path.open("rb") as stream:
-            return read_package(stream.read(MAX_PACKAGE_BYTES + 1), path.name)
+            package = read_package(stream.read(MAX_PACKAGE_BYTES + 1), path.name)
+        package.check_target(target)
+        return package
     releases = [normalize_version(version)] if version else published_versions()
     for release in releases:
-        name = f"sidepulse-{product}-{release}-ota.zip"
         base = f"{DOWNLOAD_ROOT}/v{release}"
         checksums = parse_checksums(download(f"{base}/SHA256SUMS.txt", limit=65536))
-        if name not in checksums:
+        name = target.package_name(release, checksums)
+        if name is None:
             continue
         data = download(f"{base}/{name}")
         verify_checksum(data, checksums[name], name)
         return read_package(data, name)
     requested = f" for {normalize_version(version)}" if version else ""
-    raise FirmwareError(f"No published {PRODUCT_NAMES[product]} firmware package found{requested}.")
+    raise FirmwareError(f"No published {target.name} firmware package found{requested}.")
 
 
 def _dot_upgrade_drive(device: FirmwareDevice, address: tuple[int, int]) -> FirmwareDevice:
@@ -296,7 +420,9 @@ def _dot_upgrade_drive(device: FirmwareDevice, address: tuple[int, int]) -> Firm
 
 def _check_dot_identity(usb, device: FirmwareDevice) -> None:
     info = usb.info()
-    if (info["serial"], info["version"]) != (device.serial, device.version):
+    if (info["serial"], info["version"], info["board_revision"]) != (
+        device.serial, device.version, device.board_revision,
+    ):
         raise FirmwareError("The selected Dot changed before the upgrade.")
 
 
@@ -314,7 +440,7 @@ def _wait_for_dot_drive(device: FirmwareDevice, address: tuple[int, int]) -> Fir
             if mounted.product == "dot" and mounted.serial == device.serial:
                 drives.append(mounted)
         if drives:
-            if len(drives) != 1 or drives[0].version != device.version:
+            if len(drives) != 1 or drives[0].version != device.version or drives[0].target != device.target:
                 raise FirmwareError("Cannot uniquely identify the original Dot on a mounted drive.")
             if sys.platform == "darwin" or sys.platform.startswith("linux"):
                 if usb_address_for_volume(drives[0].root) != address:
@@ -327,8 +453,7 @@ def _wait_for_dot_drive(device: FirmwareDevice, address: tuple[int, int]) -> Fir
 
 
 def write_firmware(device: FirmwareDevice, package: FirmwarePackage, *, read_only: bool = False) -> None:
-    if package.product != device.product:
-        raise FirmwareError("The firmware package does not match the device model.")
+    package.check_target(device.target)
     if read_only:
         with device_write_lock(device.root):
             _readonly_firmware(device, package)
@@ -404,12 +529,13 @@ def cmd_firmware_version(args: argparse.Namespace) -> int:
         return 1
     if args.json:
         print(json.dumps([
-            {"model": device.name, "version": device.version, "serial": device.serial, "device": str(device.root)}
+            {"model": device.name, "version": device.version, "serial": device.serial,
+             "device": str(device.root), **({"board_revision": device.board_revision} if device.product == "dot" else {})}
             for device in devices
         ]))
     else:
         for device in devices:
-            print(f"{device.name}: {device.version}  ({device.root}, serial {device.serial})")
+            print(f"{device.target.name}: {device.version}  ({device.root}, serial {device.serial})")
     return 0
 
 
@@ -417,7 +543,7 @@ def cmd_firmware_upgrade(args: argparse.Namespace) -> int:
     try:
         devices = find_devices(args.device)
         if len(devices) > 1 and not args.all:
-            paths = "\n".join(f"  {device.root}" for device in devices)
+            paths = "\n".join(f"  {device.root} ({device.target.name})" for device in devices)
             raise FirmwareError("Multiple SidePulse devices found. Select one with --device or upgrade all with --all:\n" + paths)
     except (FirmwareError, OSError) as exc:
         print(f"SidePulse firmware upgrade failed: {exc}", file=sys.stderr)
@@ -426,11 +552,12 @@ def cmd_firmware_upgrade(args: argparse.Namespace) -> int:
     packages = {}
     failed = False
     for device in devices:
-        print(f"{device.name}: firmware {device.version} ({device.root}, serial {device.serial})", flush=True)
+        target = device.target
+        print(f"{target.name}: firmware {device.version} ({device.root}, serial {device.serial})", flush=True)
         try:
-            if device.product not in packages:
-                packages[device.product] = load_package(device.product, args.release_version, args.file)
-            _upgrade_device(device, packages[device.product], dry_run=args.dry_run, read_only=args.read_only)
+            if target not in packages:
+                packages[target] = load_package(target, args.release_version, args.file)
+            _upgrade_device(device, packages[target], dry_run=args.dry_run, read_only=args.read_only)
         except (FirmwareError, OSError) as exc:
             print(f"SidePulse firmware upgrade failed for {device.root}: {exc}", file=sys.stderr)
             failed = True
@@ -438,15 +565,14 @@ def cmd_firmware_upgrade(args: argparse.Namespace) -> int:
 
 
 def _upgrade_device(device: FirmwareDevice, package: FirmwarePackage, *, dry_run: bool, read_only: bool) -> None:
-    if package.product != device.product:
-        raise FirmwareError(f"This ZIP is for {PRODUCT_NAMES[package.product]}, but the device is {device.name}.")
+    package.check_target(device.target)
     try:
         current = version_key(device.version)
     except FirmwareError:
         current = None
     target = version_key(package.version)
     if current == target:
-        print(f"{device.name} is already on firmware {package.version}.")
+        print(f"{device.target.name} is already on firmware {package.version}.")
         return
     if current is not None and current > target:
         raise FirmwareError(f"Firmware {package.version} is older than installed version {device.version}; downgrade refused.")
@@ -455,7 +581,7 @@ def _upgrade_device(device: FirmwareDevice, package: FirmwarePackage, *, dry_run
             read_only = read_only or bool(os.statvfs(device.root).f_flag & os.ST_RDONLY)
         if read_only:
             _readonly_firmware(device, package, dry_run=True)
-        print(f"Would upgrade {device.name} from {device.version} to {package.version}. Package verified; no files written.")
+        print(f"Would upgrade {device.target.name} from {device.version} to {package.version}. Package verified; no files written.")
         return
     print(f"Sending firmware {package.version}. Keep the device connected.", flush=True)
     write_firmware(device, package, read_only=read_only)

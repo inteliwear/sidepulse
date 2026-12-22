@@ -475,7 +475,7 @@ class SelectorWiringTests(StatusBarTestCase):
 class FirmwareMenuTests(StatusBarTestCase):
     def setUp(self):
         self.device = make_device()
-        self.firmware_device = FirmwareDevice(self.device.root, "dot", "1.1.0", "SPD-123")
+        self.firmware_device = FirmwareDevice(self.device.root, "dot", "1.1.0", "SPD-123", 5)
         self.controller.firmware_status = {}
         self.controller.firmware_messages = {}
         self.controller.firmware_upgrade_root = None
@@ -488,7 +488,7 @@ class FirmwareMenuTests(StatusBarTestCase):
     def test_outdated_device_shows_version_and_wired_upgrade(self):
         menu = self.menu(FirmwareStatus(self.firmware_device, "1.1.14"))
         titles = [item.title() for item in walk_menu(menu)]
-        self.assertIn("Firmware 1.1.0", titles)
+        self.assertIn("Firmware 1.1.0 · Dot rev5", titles)
         upgrade = next(item for item in walk_menu(menu) if item.title() == "Upgrade to 1.1.14…")
         self.assertEqual(str(upgrade.action()), "upgradeFirmware:")
         self.assertEqual(upgrade.representedObject(), str(self.device.root))
@@ -504,7 +504,7 @@ class FirmwareMenuTests(StatusBarTestCase):
     def test_offline_keeps_installed_version_and_reports_check_failure(self):
         menu = self.menu(FirmwareStatus(self.firmware_device, error="offline"))
         items = {item.title(): item for item in walk_menu(menu)}
-        self.assertIn("Firmware 1.1.0", items)
+        self.assertIn("Firmware 1.1.0 · Dot rev5", items)
         self.assertIn("Firmware update check unavailable", items)
         self.assertEqual(items["Firmware update check unavailable"].toolTip(), "offline")
         self.assertNotIn("Firmware up to date", items)

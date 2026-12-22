@@ -59,7 +59,7 @@ def decode_status(data):
 
 def decode_device_info(data):
     if (len(data) != 48 or data[:4] != b'SPI1' or data[4] != 1 or
-            data[5] not in (1, 2, 3) or data[6] not in (2, 4) or
+            data[5] not in (1, 2, 3, 5) or data[6] not in (2, 4) or
             data[7] & ~7 or data[44:] != bytes(4) or data[43] != 0):
         raise ValueError('invalid or truncated USB device-info response')
     version = data[12:44].split(b'\0', 1)[0].decode('ascii')

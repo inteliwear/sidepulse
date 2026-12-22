@@ -122,13 +122,13 @@ sidepulse setup
 
 ### Firmware
 
-Show the firmware version of connected SidePulse devices:
+Run this command to see the installed firmware and each Dot's hardware revision.
 
 ```sh
 sidepulse firmware version
 ```
 
-Upgrade a connected device to the latest published firmware for its model:
+Upgrade a connected device to the latest compatible firmware.
 
 ```sh
 sidepulse firmware upgrade
@@ -146,8 +146,11 @@ sidepulse firmware upgrade --all --dry-run
 sidepulse firmware upgrade --all
 ```
 
-Each device gets the release for its model. If an upgrade fails, the command
-reports the device, continues with the others, and exits with a failure status.
+**Dot rev2 and rev5 require different firmware**, even when the version numbers
+match. The CLI checks each Dot's revision over USB or from its device status.
+If the revision can't be verified or there's no compatible release, the CLI
+leaves that Dot unchanged. With `--all`, it reports failures, continues with
+the other devices, and exits with a failure status if any update failed.
 
 Choose a specific version or install a downloaded ZIP:
 
@@ -156,9 +159,9 @@ sidepulse firmware upgrade --version 1.1.0
 sidepulse firmware upgrade --file firmware/v1.1.0/sidepulse-pro-1.1.0-ota.zip
 ```
 
-Use the ZIP for your model from the [firmware downloads](firmware/README.md).
-Local ZIPs work offline. The CLI rejects packages for the wrong model and older
-versions, and skips a version that is already installed.
+Use the ZIP for your model and revision from the [firmware downloads](firmware/README.md).
+Local ZIPs work offline. The CLI rejects packages for the wrong model or
+revision and older versions, and skips a version that is already installed.
 
 On macOS, a Pro with firmware 1.1 or newer can receive an update through its
 `setup.html` control channel when the drive is mounted read-only. To require
@@ -957,8 +960,9 @@ saved from a session's Open Options takes precedence for that provider in
 T3 Code. T3 Code sessions drive the same desktop, LED, and linked-phone status
 updates as hook sessions.
 
-Open a connected device under **Devices** to see its firmware version. The app
-checks published releases for that model in the background and offers
+Open a connected device under **Devices** to see its firmware version and,
+for a Dot, its detected hardware revision. The app checks for compatible
+releases in the background and offers
 **Upgrade to VERSION…** when newer firmware is available. The update is
 downloaded and verified before transfer. Keep the device connected for at least
 10 seconds after transfer, then reconnect it to confirm the installed version.

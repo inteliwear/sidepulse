@@ -3390,9 +3390,12 @@ def build_device_menu_item(device: StatusBarDevice, target: StatusBarController)
         if device.connected:
             status = target.firmware_status.get(device.root)
             version = "checking…" if status is None else "unavailable"
+            revision = ""
             if status is not None and status.device is not None:
                 version = status.device.version
-            submenu.addItem_(disabled_menu_item(f"Firmware {version}"))
+                if status.device.board_revision is not None:
+                    revision = f" · Dot rev{status.device.board_revision}"
+            submenu.addItem_(disabled_menu_item(f"Firmware {version}{revision}"))
             message = target.firmware_messages.get(device.root)
             if message:
                 entry = disabled_menu_item(message[0])
