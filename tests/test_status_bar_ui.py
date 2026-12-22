@@ -904,6 +904,7 @@ class WindowBuildTests(StatusBarTestCase):
         self.assertEqual(window.contentView().frame().size.height, sb.SETTINGS_AGENTS_WINDOW_HEIGHT)
         self.assertIn("cursor_hook_status", self.controller.settings_fields)
         aligned_fields = (
+            "copilot_hook_status",
             "codex_hook_status",
             "claude_hook_status",
             "grok_hook_status",

@@ -44,7 +44,7 @@ at `~/.local/bin/sidepulse`, and runs `sidepulse setup`.
 All available components are checked by default, and **Install** is focused.
 Use the up and down arrow keys to move, Space to toggle a checkbox, and Enter
 on **Install** to start setup. Press `q` to cancel.
-The Agent hooks group lists Codex, Claude Code, Grok, Cursor, Junie, and Antigravity on
+The Agent hooks group includes Codex, Claude Code, Grok, Cursor, Junie, Antigravity, and GitHub Copilot on
 macOS and Linux. The macOS integrations group lists SD card ejection prevention
 (important for deep sleep) and the status-bar indicator. Leaving an item
 unchecked skips its setup for this run. The core CLI and background service are
@@ -572,7 +572,7 @@ SidePulse Pro and SidePulse Dot.
 
 #### AI Agent Monitoring
 
-SidePulse monitors Codex, Claude, Grok, Cursor, Junie, and Antigravity through hooks and
+SidePulse monitors Codex, Claude, Grok, Cursor, Junie, Antigravity, and GitHub Copilot through hooks and
 OpenCode and Herdr through plugins. Agent activity drives the LED status.
 
 Agent status modes:
@@ -655,6 +655,22 @@ The monitor currently supports:
 | Claude | `~/.claude/settings.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/claude.jsonl` |
 | Grok | `~/.grok/hooks/sidepulse.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/grok.jsonl` |
 | Antigravity | `~/.gemini/config/hooks.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/antigravity.jsonl` |
+| GitHub Copilot | `~/.copilot/hooks/sidepulse.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/copilot.jsonl` |
+
+#### GitHub Copilot
+
+Run `sidepulse setup copilot` and start a **new local session** in Copilot CLI,
+the GitHub Copilot desktop app, or the **Copilot** agent in JetBrains. Restart
+the host if it keeps an existing agent process running. If you use `COPILOT_HOME`,
+set it to the same directory during setup and when running Copilot.
+Run `sidepulse doctor` to check that `copilot` shows `hooks enabled: True`,
+then `sidepulse live` to watch status changes as you send a prompt.
+
+SidePulse observes [Copilot lifecycle hooks](https://docs.github.com/en/copilot/reference/hooks-reference)
+without returning permission decisions. Questions and permission prompts show
+as waiting for input; automatically approved tools do not. Inline completions
+and the JetBrains **Local** agent do not use these hooks. Local hooks do not
+monitor sessions running in the cloud.
 
 #### Local reply classifier (Apple Silicon)
 
@@ -794,6 +810,7 @@ sidepulse setup grok
 sidepulse setup cursor
 sidepulse setup junie
 sidepulse setup antigravity
+sidepulse setup copilot
 sidepulse setup opencode
 sidepulse setup herdr
 ```
@@ -897,6 +914,7 @@ sidepulse setup grok --uninstall
 sidepulse setup cursor --uninstall
 sidepulse setup junie --uninstall
 sidepulse setup antigravity --uninstall
+sidepulse setup copilot --uninstall
 sidepulse setup opencode --uninstall
 sidepulse setup herdr --uninstall
 ```
@@ -1006,7 +1024,7 @@ firmware/websim `sdled.wasm` engine, then AppKit only draws the returned RGB
 frames.
 
 Open `Settings...` from the dropdown to manage agent integrations. The settings
-window can manage Codex, Claude, Grok, Cursor, Junie, and Antigravity hooks and the OpenCode and Herdr plugins.
+window can manage Codex, Claude, Grok, Cursor, Junie, Antigravity, and GitHub Copilot hooks and the OpenCode and Herdr plugins.
 The transcript checkboxes apply only to explicit file-based diagnostics. The status-bar app reads
 accounted OSC-style JSON through the daemon socket. Settings are stored at
 `${XDG_CONFIG_HOME:-~/.config}/sidepulse/agent-monitor/settings.json`.

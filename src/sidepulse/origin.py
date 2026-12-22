@@ -111,8 +111,13 @@ def origin_from_environment(provider: str, env: Mapping[str, str]) -> AgentOrigi
             return surface_origin(provider, "app", "env:__CFBundleIdentifier")
         if provider == "grok" and "grok" in bundle_id:
             return surface_origin(provider, "app", "env:__CFBundleIdentifier")
-        if provider == "junie" and "jetbrains" in bundle_id and not jedi_term:
+        if provider in {"junie", "copilot"} and "jetbrains" in bundle_id and not jedi_term:
             return surface_origin(provider, "ide", "env:__CFBundleIdentifier")
+        if provider == "copilot" and bundle_id == "com.github.githubapp":
+            return surface_origin(provider, "app", "env:__CFBundleIdentifier")
+
+    if provider == "copilot" and env.get("COPILOT_PORT"):
+        return surface_origin(provider, "app", "env:COPILOT_PORT")
 
     for ide in JETBRAINS_IDES:
         if bundle_id == ide.bundle_id.lower():
@@ -149,7 +154,9 @@ def origin_from_processes(
         return surface_origin(provider, "app", "process:Claude.app")
     if provider == "grok" and "grok.app" in haystack:
         return surface_origin(provider, "app", "process:Grok.app")
-    if provider == "junie" and any(
+    if provider == "copilot" and "github copilot.app" in haystack:
+        return surface_origin(provider, "app", "process:GitHub Copilot.app")
+    if provider in {"junie", "copilot"} and any(
         token in haystack
         for token in (
             "intellij idea.app",
@@ -175,6 +182,8 @@ def origin_from_processes(
             return surface_origin(provider, "cli", "process:grok")
         if provider == "junie" and basename == "junie":
             return surface_origin(provider, "cli", "process:junie")
+        if provider == "copilot" and basename == "copilot":
+            return surface_origin(provider, "cli", "process:copilot")
 
     return None
 
@@ -202,6 +211,10 @@ def surface_origin(provider: str, surface: str, source: str) -> AgentOrigin:
         ("junie", "cli"): "Junie CLI",
         ("junie", "ide"): "Junie in JetBrains IDE",
         ("junie", "transcript"): "Junie Transcript",
+        ("copilot", "app"): "GitHub Copilot App",
+        ("copilot", "cli"): "GitHub Copilot CLI",
+        ("copilot", "ide"): "Copilot in JetBrains IDE",
+        ("copilot", "vscode"): "Copilot in VS Code",
     }
     if surface == "t3code":
         label = f"{provider_label(provider)} in T3 Code"
