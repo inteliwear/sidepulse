@@ -2874,16 +2874,18 @@ class StatusBarController(NSObject):
             animation_id = existing_id or custom_agent_animation_id(
                 name, self.settings.custom_agent_animations
             )
-            self.settings = self.settings.with_custom_agent_animation(
+            updated = self.settings.with_custom_agent_animation(
                 animation_id,
                 name=name,
                 program=program,
             )
             if mode is not None:
-                self.settings = self.settings.with_agent_animation(mode, animation_id)
-            save_settings(self.settings)
+                updated = updated.with_agent_animation(mode, animation_id)
+            save_settings(updated)
+            self.settings = updated
         except Exception as exc:
-            self.set_settings_message(f"Could not add custom animation: {exc}")
+            action = "update" if existing_id is not None else "add"
+            self.set_settings_message(f"Could not {action} custom animation: {exc}")
             return
 
         self.agent_animation_editor_window.orderOut_(None)
