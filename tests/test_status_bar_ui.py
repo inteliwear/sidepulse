@@ -909,6 +909,7 @@ class WindowBuildTests(StatusBarTestCase):
             "grok_hook_status",
             "cursor_hook_status",
             "junie_hook_status",
+            "devin_hook_status",
             "opencode_hook_status",
             "herdr_hook_status",
             "t3code_status",

@@ -44,7 +44,7 @@ at `~/.local/bin/sidepulse`, and runs `sidepulse setup`.
 All available components are checked by default, and **Install** is focused.
 Use the up and down arrow keys to move, Space to toggle a checkbox, and Enter
 on **Install** to start setup. Press `q` to cancel.
-The Agent hooks group lists Codex, Claude Code, Grok, Cursor, Junie, and Antigravity on
+The Agent hooks group lists Codex, Claude Code, Grok, Cursor, Junie, Antigravity, and Devin on
 macOS and Linux. The macOS integrations group lists SD card ejection prevention
 (important for deep sleep) and the status-bar indicator. Leaving an item
 unchecked skips its setup for this run. The core CLI and background service are
@@ -572,7 +572,7 @@ SidePulse Pro and SidePulse Dot.
 
 #### AI Agent Monitoring
 
-SidePulse monitors Codex, Claude, Grok, Cursor, Junie, and Antigravity through hooks and
+SidePulse monitors Codex, Claude, Grok, Cursor, Junie, Antigravity, and Devin through hooks and
 OpenCode and Herdr through plugins. Agent activity drives the LED status.
 
 Agent status modes:
@@ -655,6 +655,7 @@ The monitor currently supports:
 | Claude | `~/.claude/settings.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/claude.jsonl` |
 | Grok | `~/.grok/hooks/sidepulse.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/grok.jsonl` |
 | Antigravity | `~/.gemini/config/hooks.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/antigravity.jsonl` |
+| Devin | `${XDG_CONFIG_HOME:-~/.config}/devin/config.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/devin.jsonl` |
 
 #### Local reply classifier (Apple Silicon)
 
@@ -724,7 +725,7 @@ sidepulse setup
 ```
 
 `sidepulse setup` installs or refreshes all supported agent integrations, including
-Junie CLI, Google Antigravity, the OpenCode plugin, and the Herdr plugin when Herdr is available. On macOS it installs SidePulse Pro Eject Prevention, writes the status-bar
+Junie CLI, Google Antigravity, Devin, the OpenCode plugin, and the Herdr plugin when Herdr is available. On macOS it installs SidePulse Pro Eject Prevention, writes the status-bar
 LaunchAgent, starts both helpers immediately, and enables them at login. This is
 intentionally an explicit command instead of a `pip install` side effect. To set
 up only one provider, pass its name, for example `sidepulse setup junie`.
@@ -794,6 +795,7 @@ sidepulse setup grok
 sidepulse setup cursor
 sidepulse setup junie
 sidepulse setup antigravity
+sidepulse setup devin
 sidepulse setup opencode
 sidepulse setup herdr
 ```
@@ -875,7 +877,7 @@ Codex `PermissionRequest` events are treated as Ask and remain sticky until the
 matching tool command finishes. This prevents unrelated same-session activity
 from hiding an approval prompt that is still waiting on the user.
 
-For Codex, Claude, Grok, Cursor, or Junie projects that should report this reliably, add
+For Codex, Claude, Grok, Cursor, Junie, or Devin projects that should report this reliably, add
 guidance like this to the relevant agent instructions:
 
 ```text
@@ -897,6 +899,7 @@ sidepulse setup grok --uninstall
 sidepulse setup cursor --uninstall
 sidepulse setup junie --uninstall
 sidepulse setup antigravity --uninstall
+sidepulse setup devin --uninstall
 sidepulse setup opencode --uninstall
 sidepulse setup herdr --uninstall
 ```
@@ -1006,7 +1009,7 @@ firmware/websim `sdled.wasm` engine, then AppKit only draws the returned RGB
 frames.
 
 Open `Settings...` from the dropdown to manage agent integrations. The settings
-window can manage Codex, Claude, Grok, Cursor, Junie, and Antigravity hooks and the OpenCode and Herdr plugins.
+window can manage Codex, Claude, Grok, Cursor, Junie, Antigravity, and Devin hooks and the OpenCode and Herdr plugins.
 The transcript checkboxes apply only to explicit file-based diagnostics. The status-bar app reads
 accounted OSC-style JSON through the daemon socket. Settings are stored at
 `${XDG_CONFIG_HOME:-~/.config}/sidepulse/agent-monitor/settings.json`.
@@ -1026,6 +1029,18 @@ Use **⌘K** to find the chat. You can grant or revoke access later in System Se
 CLI sessions resume in Terminal. The SidePulse hook group appears in the
 CLI's `/hooks` view and the app and IDE's Hooks settings.
 [Antigravity hook reference](https://antigravity.google/docs/hooks)
+
+Devin CLI and Devin Desktop share the user-level hooks in
+`${XDG_CONFIG_HOME:-~/.config}/devin/config.json` (`%APPDATA%\devin\config.json` on
+Windows). Run `sidepulse setup devin`, then start a new Devin session. To check the
+hooks, run `/hooks` in the CLI or open Customize > Hooks in Devin Desktop. If the file
+has comments, setup leaves it alone and says so. This needs Devin 3000.11.92 or newer.
+
+Local sessions can be resumed in Terminal; cloud sessions are not tracked. Devin runs no
+hook when you interrupt a turn or deny a permission in the CLI, so the last status stays
+until your next message. Devin also runs the hooks in `~/.claude/settings.json`;
+SidePulse reports those events once, as Devin.
+[Devin hook reference](https://docs.devin.ai/cli/extensibility/hooks/overview)
 
 Junie support uses its user-level `~/.junie/config.json` hooks. Junie currently
 emits hooks from its interactive and batch CLI hosts, including CLI sessions

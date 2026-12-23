@@ -121,6 +121,7 @@ from .herdr import (
 from .install import (
     configure_t3code_monitoring,
     configure_antigravity_hooks,
+    configure_devin_hooks,
     install_claude_hooks,
     install_codex_hooks,
     install_cursor_hooks,
@@ -161,6 +162,7 @@ from .models import AgentMode, AgentStatus, MODE_LABELS, REMOTE_HERDR_ORIGIN, pr
 from .providers import (
     ProviderConfig,
     detect_antigravity_config,
+    detect_devin_config,
     detect_claude_config,
     detect_codex_config,
     detect_cursor_config,
@@ -410,7 +412,7 @@ SIDEPULSE_NOTCH_FEATURE_ENABLED = True
 STATUS_BAR_MAX_LINES_PER_SOURCE = 500
 SETTINGS_WINDOW_WIDTH = 680
 SETTINGS_WINDOW_HEIGHT = 560
-SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 80
+SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 106
 SETTINGS_ANIMATIONS_WINDOW_WIDTH = 720
 SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 500
 SETTINGS_TAB_Y = 44
@@ -1017,6 +1019,14 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def uninstallAntigravityHooks_(self, _sender):
         self.update_hooks("antigravity", install=False)
+
+    @objc.IBAction
+    def installDevinHooks_(self, _sender):
+        self.update_hooks("devin", install=True)
+
+    @objc.IBAction
+    def uninstallDevinHooks_(self, _sender):
+        self.update_hooks("devin", install=False)
 
     @objc.IBAction
     def installJunieHooks_(self, _sender):
@@ -1745,6 +1755,10 @@ class StatusBarController(NSObject):
             self.settings_fields.get("antigravity_hook_status"),
             hook_status_text(detect_antigravity_config()),
         )
+        set_field_value(
+            self.settings_fields.get("devin_hook_status"),
+            hook_status_text(detect_devin_config()),
+        )
         junie = detect_junie_config()
         opencode = detect_opencode_config()
         self.refresh_t3_monitoring()
@@ -1984,6 +1998,8 @@ class StatusBarController(NSObject):
                 result = uninstall_cursor_hooks()
             elif provider == "antigravity":
                 result = configure_antigravity_hooks(uninstall=not install)
+            elif provider == "devin":
+                result = configure_devin_hooks(uninstall=not install)
             elif provider == "junie" and install:
                 result = install_junie_hooks()
             elif provider == "junie":
@@ -2005,7 +2021,7 @@ class StatusBarController(NSObject):
             if result.changed:
                 message += " Restart OpenCode to apply the change."
         else:
-            message = f"{provider.title()} hooks {action}."
+            message = f"{provider.title()} hooks {result.note or action}."
         if provider == "codex" and install and result.changed:
             message += " Restart Codex to activate them in new sessions."
         self.set_settings_message(message)
@@ -4372,7 +4388,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     secondary_action_x = 500
     value_width = primary_action_x - value_x - 5
 
-    add_label(agents_tab, "Agent Integrations", section_x, 504, 240, 24)
+    add_label(agents_tab, "Agent Integrations", section_x, 530, 240, 24)
 
     def add_hook_row(
         title: str,
@@ -4408,36 +4424,39 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         return status
 
     codex_status = add_hook_row(
-        "Codex", 470, "installCodexHooks:", "uninstallCodexHooks:"
+        "Codex", 496, "installCodexHooks:", "uninstallCodexHooks:"
     )
     claude_status = add_hook_row(
-        "Claude", 444, "installClaudeHooks:", "uninstallClaudeHooks:"
+        "Claude", 470, "installClaudeHooks:", "uninstallClaudeHooks:"
     )
     grok_status = add_hook_row(
-        "Grok", 418, "installGrokHooks:", "uninstallGrokHooks:"
+        "Grok", 444, "installGrokHooks:", "uninstallGrokHooks:"
     )
     cursor_status = add_hook_row(
-        "Cursor", 392, "installCursorHooks:", "uninstallCursorHooks:"
+        "Cursor", 418, "installCursorHooks:", "uninstallCursorHooks:"
     )
     junie_status = add_hook_row(
-        "Junie", 366, "installJunieHooks:", "uninstallJunieHooks:"
+        "Junie", 392, "installJunieHooks:", "uninstallJunieHooks:"
     )
 
     opencode_status = add_hook_row(
-        "OpenCode", 340, "installOpenCodePlugin:", "uninstallOpenCodePlugin:"
+        "OpenCode", 366, "installOpenCodePlugin:", "uninstallOpenCodePlugin:"
     )
 
     herdr_status = add_hook_row(
-        "Herdr", 314, "installHerdrPlugin:", "uninstallHerdrPlugin:"
+        "Herdr", 340, "installHerdrPlugin:", "uninstallHerdrPlugin:"
     )
 
     t3code_status = add_hook_row(
-        "T3 Code", 288, "installT3CodeMonitoring:", "uninstallT3CodeMonitoring:",
+        "T3 Code", 314, "installT3CodeMonitoring:", "uninstallT3CodeMonitoring:",
         install_title="Enable", uninstall_title="Disable",
     )
 
     antigravity_status = add_hook_row(
-        "Antigravity", 262, "installAntigravityHooks:", "uninstallAntigravityHooks:"
+        "Antigravity", 288, "installAntigravityHooks:", "uninstallAntigravityHooks:"
+    )
+    devin_status = add_hook_row(
+        "Devin", 262, "installDevinHooks:", "uninstallDevinHooks:"
     )
 
     add_separator(agents_tab, section_x, 248, tab_width - 48)
@@ -4725,6 +4744,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "grok_hook_status": grok_status,
         "cursor_hook_status": cursor_status,
         "antigravity_hook_status": antigravity_status,
+        "devin_hook_status": devin_status,
         "junie_hook_status": junie_status,
         "opencode_hook_status": opencode_status,
         "herdr_hook_status": herdr_status,
@@ -6087,6 +6107,7 @@ _BUILTIN_PROVIDER_BADGES = {
     "cursor": ("CU", (0.23, 0.27, 0.34)),
     "junie": ("J", (0.36, 0.24, 0.70)),
     "opencode": ("OC", (0.18, 0.36, 0.58)),
+    "devin": ("D", (0.10, 0.44, 0.52)),
 }
 
 
