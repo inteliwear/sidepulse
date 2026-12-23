@@ -148,7 +148,7 @@
       "$ref": "#/$defs/presentationContext"
     },
     "unless_state": {
-      "const": "done"
+      "enum": ["done", "blocked"]
     },
     "unless_kind": {
       "enum": ["permission", "question", "auth"]

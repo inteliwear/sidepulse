@@ -331,7 +331,7 @@ class ProgramState:
                 ignored = ignored or report['_finished_tool'] != previous['_waiting_tool']
             if previous is not None and previous['status']['state'] == 'blocked':
                 question_guard = report.get('_question_guard')
-                ignored = ignored or (
+                ignored = ignored or report.get('unless_state') == 'blocked' or (
                     guard_kind is not None and previous['status'].get('kind') == guard_kind
                 ) or (
                     isinstance(question_guard, dict)
