@@ -11,7 +11,12 @@ from .audit import append_status_audit_record
 from .collector import StatusMetadata, project_dir_from_event, status_from_event, title_from_event
 from .text_utils import read_recent_lines
 from .origin import annotate_payload_with_origin
-from .providers import detect_log_path, infer_provider_from_payload, parse_log_line
+from .providers import (
+    detect_devin_config,
+    detect_log_path,
+    infer_provider_from_payload,
+    parse_log_line,
+)
 
 
 def format_hook_payload(
@@ -211,6 +216,15 @@ def hook_log_main(provider: str, log_path: Path, event: str | None = None) -> in
             payload = raw if isinstance(raw, dict) else {}
             normalized = normalize_junie_payload(payload, log_path)
             payload_text = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False)
+
+        elif provider in {"claude", "devin"} and os.environ.get("DEVIN_PROJECT_DIR"):
+            # Devin sets this for its hooks only, and also runs the ones in ~/.claude/settings.json.
+            if provider == "claude":
+                if detect_devin_config().hooks_enabled:
+                    return 0  # Devin's own hook already reports this event.
+                provider, log_path = "devin", detect_log_path("devin")
+            raw = json.loads(payload_text)
+            payload_text = json.dumps({"cwd": os.environ["DEVIN_PROJECT_DIR"], **raw}, ensure_ascii=False)
 
         actual_provider, actual_log_path, line = routed_hook_payload(
             provider,

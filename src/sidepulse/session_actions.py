@@ -129,6 +129,8 @@ def session_resume_command(status: AgentStatus) -> str | None:
         return f"cd {cwd} && grok --resume {session_id}"
     if provider == "antigravity" and status.origin == "Antigravity CLI":
         return f"cd {cwd} && agy --conversation {session_id}"
+    if provider == "devin":
+        return f"cd {cwd} && devin --resume {session_id}"
     if provider == "junie":
         return f"cd {cwd} && junie --session-id={session_id} --resume"
     if provider == "opencode":

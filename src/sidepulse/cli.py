@@ -29,6 +29,7 @@ from .hook import hook_log_main
 from .install import (
     configure_t3code_monitoring,
     configure_antigravity_hooks,
+    configure_devin_hooks,
     install_claude_hooks,
     install_codex_hooks,
     install_cursor_hooks,
@@ -193,6 +194,7 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     setup.add_argument("--cursor-log", type=Path, help="Cursor JSONL log path.")
     setup.add_argument("--antigravity-log", type=Path, help="Antigravity JSONL log path.")
     setup.add_argument("--junie-log", type=Path, help="Junie JSONL log path.")
+    setup.add_argument("--devin-log", type=Path, help="Devin JSONL log path.")
     setup.add_argument("--dry-run", action="store_true", help="Show what would change.")
     setup.add_argument(
         "--no-agent-monitor",
@@ -1266,6 +1268,8 @@ def install_hook_results(args: argparse.Namespace):
             results.append(install_claude_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "antigravity":
             results.append(configure_antigravity_hooks(log_path=log_path, dry_run=args.dry_run))
+        elif provider == "devin":
+            results.append(configure_devin_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "cursor":
             results.append(install_cursor_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "grok":
@@ -1310,6 +1314,8 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             results.append(uninstall_claude_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "antigravity":
             results.append(configure_antigravity_hooks(log_path=log_path, dry_run=args.dry_run, uninstall=True))
+        elif provider == "devin":
+            results.append(configure_devin_hooks(log_path=log_path, dry_run=args.dry_run, uninstall=True))
         elif provider == "cursor":
             results.append(uninstall_cursor_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "grok":

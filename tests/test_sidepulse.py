@@ -4021,6 +4021,10 @@ class AgentMonitorTests(unittest.TestCase):
                 return_value=InstallResult("antigravity", Path("/tmp/hooks.json"), None, True),
             ) as antigravity,
             patch.object(
+                cli_module, "configure_devin_hooks",
+                return_value=InstallResult("devin", Path("/tmp/devin.json"), None, True),
+            ) as devin,
+            patch.object(
                 cli_module,
                 "install_opencode_plugin",
                 return_value=opencode_result,
@@ -4047,6 +4051,7 @@ class AgentMonitorTests(unittest.TestCase):
         grok.assert_called_once()
         junie.assert_called_once()
         antigravity.assert_called_once()
+        devin.assert_called_once()
         opencode.assert_called_once_with(dry_run=False)
         t3code.assert_called_once_with(True, dry_run=False)
         herdr.assert_called_once_with(uninstall=False, dry_run=False)

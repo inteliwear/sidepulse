@@ -32,10 +32,12 @@ from .providers import (
     CLAUDE_EVENTS,
     CODEX_EVENTS,
     CURSOR_EVENTS,
+    DEVIN_EVENTS,
     GROK_EVENTS,
     JUNIE_EVENTS,
     JUNIE_MONITOR_EVENTS,
     default_cursor_hook_config_path,
+    default_devin_config_path,
     default_grok_hook_config_path,
     default_junie_hook_config_path,
     default_opencode_plugin_path,
@@ -261,6 +263,51 @@ def configure_antigravity_hooks(
             backup = backup_file(config)
             config.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return InstallResult("antigravity", config, target_log, changed, backup, dry_run)
+
+
+def configure_devin_hooks(
+    log_path: Path | None = None,
+    config_path: Path | None = None,
+    dry_run: bool = False,
+    *,
+    uninstall: bool = False,
+) -> InstallResult:
+    config = config_path or default_devin_config_path()
+    target_log = (log_path or detect_log_path("devin")).expanduser()
+    try:
+        data = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        # Devin allows comments here, and rewriting the file would drop them.
+        return InstallResult(
+            "devin", config, target_log, False, dry_run=dry_run,
+            note="skipped because the config has comments or is not valid; make it plain JSON and retry",
+        )
+
+    original = json.dumps(data, sort_keys=True)
+    data = clean_json_hook_data(data, target_log, DEVIN_EVENTS)
+    if not uninstall:
+        hooks = data.setdefault("hooks", {})
+        command = hook_command("devin", target_log)
+        for event_name in DEVIN_EVENTS:
+            entries = hooks.get(event_name)
+            # Devin matchers are regular expressions. Omitting one matches every tool.
+            hooks[event_name] = [
+                *(entries if isinstance(entries, list) else []),
+                {"hooks": [{"type": "command", "command": command}]},
+            ]
+
+    changed = json.dumps(data, sort_keys=True) != original
+    backup = None
+    if changed and not dry_run:
+        config.parent.mkdir(parents=True, exist_ok=True)
+        backup = backup_file(config)
+        config.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if not uninstall:
+            target_log.parent.mkdir(parents=True, exist_ok=True)
+            target_log.touch(exist_ok=True)
+    return InstallResult("devin", config, target_log, changed, backup, dry_run)
 
 
 def install_junie_hooks(

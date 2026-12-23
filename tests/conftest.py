@@ -10,6 +10,7 @@ def isolated_windows_profile(tmp_path, monkeypatch):
         # Windows resolves ~ from USERPROFILE, not HOME. Child processes must
         # never fall back to the signed-in account or its running daemon.
         for key, value in {'USERPROFILE': tmp_path, 'HOME': tmp_path,
+                           'APPDATA': tmp_path / 'AppData/Roaming',
                            'XDG_CONFIG_HOME': tmp_path / '.config',
                            'XDG_STATE_HOME': tmp_path / '.local/state',
                            'XDG_DATA_HOME': tmp_path / '.local/share'}.items():
