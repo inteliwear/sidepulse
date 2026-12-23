@@ -241,3 +241,435 @@ def test_permission_invocations_replace_one_session_state(store):
     emit('PermissionRequest')
     emit('PostToolUse', 'call-3')  # Request omitted the ID, completion supplied it.
     assert aggregate_status(store.statuses()).mode.value == 'working'
+
+
+def test_session_timeout_expires_anonymous_hooks_but_keeps_third_party(store):
+    old = int((datetime.now(timezone.utc) - timedelta(minutes=25)).timestamp() * 1000)
+    missing_id = hook_report('claude', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+    blank_id = hook_report('cursor', {'hook_event_name': 'UserPromptSubmit', 'session_id': '', 'cwd': '/work/repo'})
+    agent_only = hook_report('claude', {'hook_event_name': 'PreToolUse', 'agent_id': 'sub-1', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+    for item in (missing_id, blank_id, agent_only):
+        store.submit(item, observed_at=old)
+    store.submit({**report('working'), 'scope': 'third-party'}, observed_at=old)
+    monitor = ProgramMonitor(store)
+
+    with patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings(session_timeout_seconds=1800)):
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.active_count == 4
+        anon_rows = [row for row in snapshot.statuses if row.provider in {'claude', 'cursor'}]
+        assert len(anon_rows) == 3
+        assert all(row.session_id and row.session_id.startswith('program:') for row in anon_rows)
+
+    with patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings(session_timeout_seconds=600)):
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.active_count == 1
+        assert [row.display_name for row in snapshot.statuses] == ['third-party']
+        assert not snapshot.stale_statuses
+
+
+@pytest.mark.parametrize('provider', ['cursor', 'claude'])
+@pytest.mark.parametrize('end_kind', ['SessionEnd', 'Stop', 'SessionClosed', 'Interrupt'])
+def test_named_conversation_end_closes_matching_anonymous_leftovers(store, provider, end_kind):
+    from sidepulse.program_status import SESSION_CLOSED_EVENT
+
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    named = hook_report(provider, {'hook_event_name': 'UserPromptSubmit', 'session_id': 'named-1', 'cwd': '/work/repo'})
+    anon_unknown = hook_report(provider, {'hook_event_name': 'PreToolUse', 'session_id': '', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+    anon_agent = hook_report(provider, {'hook_event_name': 'PreToolUse', 'agent_id': 'sub-1', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+    store.submit(named, observed_at=t0)
+    store.submit(anon_unknown, observed_at=t0 + 100)
+    store.submit(anon_agent, observed_at=t0 + 200)
+    assert len(store.statuses()) == 3
+
+    if end_kind == 'SessionClosed':
+        ending = {
+            'v': 1,
+            'type': 'program_status',
+            'scope': named['scope'],
+            'status': {'state': 'clear'},
+            'context': {
+                'provider': provider,
+                'session_id': 'named-1',
+                'cwd': '/work/repo',
+                'event_name': SESSION_CLOSED_EVENT,
+            },
+        }
+    else:
+        ending = hook_report(provider, {'hook_event_name': end_kind, 'session_id': 'named-1', 'cwd': '/work/repo'})
+    store.submit(ending, observed_at=t0 + 500)
+
+    if end_kind == 'SessionClosed':
+        assert not store.statuses()
+        closed = store.statuses(include_closed=True)
+        assert [row.session_id for row in closed] == ['named-1']
+    else:
+        assert [row.session_id for row in store.statuses()] == ['named-1']
+        assert [row.session_id for row in store.statuses(include_closed=True)] == ['named-1']
+
+    with patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings()):
+        snapshot = ProgramMonitor(store).snapshot()
+    assert all(not (row.session_id or '').startswith('program:') for row in snapshot.statuses + snapshot.stale_statuses)
+
+    for target in ('phone', 'desktop'):
+        events_by_scope = {}
+        for _, event in store.pending_events(target):
+            events_by_scope[event['scope']] = event
+        assert events_by_scope[anon_unknown['scope']]['status']['state'] == 'clear'
+        assert events_by_scope[anon_agent['scope']]['status']['state'] == 'clear'
+
+
+@pytest.mark.parametrize('end_kind', ['Stop', 'SessionEnd', 'SessionClosed'])
+def test_cursor_triggered_claude_hooks_and_inherited_cwd_close_anonymous_leftover(store, end_kind):
+    from sidepulse.program_status import SESSION_CLOSED_EVENT
+    from sidepulse.providers import parse_log_line
+
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    anon_payload = {
+        'hook_event_name': 'PreToolUse',
+        'tool_name': 'Bash',
+        'cursor_version': '0.50.0',
+        'workspace_roots': ['/work/repo'],
+    }
+    named_payload = {
+        'hook_event_name': 'UserPromptSubmit',
+        'session_id': 'cursor-claude-1',
+        'cursor_version': '0.50.0',
+        'cwd': '/work/repo/subdir',
+        'workspace_roots': ['/work/repo'],
+    }
+    assert parse_log_line('claude', json.dumps(anon_payload)).cwd == '/work/repo'
+    assert parse_log_line('claude', json.dumps(named_payload)).cwd == '/work/repo'
+
+    named = hook_report('claude', named_payload)
+    anon = hook_report('claude', anon_payload)
+    assert named['context']['cwd'] == '/work/repo'
+    assert anon['context']['cwd'] == '/work/repo'
+
+    store.submit(named, observed_at=t0)
+    store.submit(anon, observed_at=t0 + 100)
+    assert len(store.statuses()) == 2
+
+    if end_kind == 'SessionClosed':
+        # Ending clear omits cwd and relies on the previous row's context.
+        ending = {
+            'v': 1,
+            'type': 'program_status',
+            'scope': named['scope'],
+            'status': {'state': 'clear'},
+            'context': {
+                'provider': 'claude',
+                'session_id': 'cursor-claude-1',
+                'event_name': SESSION_CLOSED_EVENT,
+            },
+        }
+    else:
+        # Ending Stop/SessionEnd omits cwd and workspace_roots, relying on inherited cwd.
+        ending = hook_report('claude', {'hook_event_name': end_kind, 'session_id': 'cursor-claude-1'})
+        assert 'cwd' not in ending['context']
+    store.submit(ending, observed_at=t0 + 300)
+
+    if end_kind == 'SessionClosed':
+        assert not store.statuses()
+        assert [row.session_id for row in store.statuses(include_closed=True)] == ['cursor-claude-1']
+    else:
+        assert [row.session_id for row in store.statuses()] == ['cursor-claude-1']
+        assert [row.session_id for row in store.statuses(include_closed=True)] == ['cursor-claude-1']
+    cleared = [event for _, event in store.pending_events('phone') if event['scope'] == anon['scope']]
+    assert cleared[-1]['status']['state'] == 'clear'
+
+
+def test_named_conversation_end_closes_anonymous_leftover_by_t3_link(store):
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    link = 't3code://threads/env-1/thread-1'
+
+    # Register both scopes before attaching t3_link so they remain distinct entries.
+    named = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'named-t3', 'cwd': '/work/named'})
+    anon = hook_report('claude', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': '/work/other'})
+    store.submit(named, observed_at=t0)
+    store.submit(anon, observed_at=t0 + 100)
+
+    named_linked = hook_report('claude', {
+        'hook_event_name': 'PreToolUse', 'session_id': 'named-t3', 'tool_name': 'Bash',
+        'cwd': '/work/named', 't3_link': link,
+    })
+    anon_linked = hook_report('claude', {
+        'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
+        'cwd': '/work/other', 't3_link': link,
+    })
+    store.submit(named_linked, observed_at=t0 + 200)
+    store.submit(anon_linked, observed_at=t0 + 300)
+    assert len(store.statuses()) == 2
+
+    ending = hook_report('claude', {'hook_event_name': 'Stop', 'session_id': 'named-t3', 't3_link': link})
+    store.submit(ending, observed_at=t0 + 400)
+
+    assert [row.session_id for row in store.statuses()] == ['named-t3']
+    assert [row.session_id for row in store.statuses(include_closed=True)] == ['named-t3']
+    cleared = [event for _, event in store.pending_events('phone') if event['scope'] == anon['scope']]
+    assert cleared[-1]['status']['state'] == 'clear'
+
+
+def test_unrelated_anonymous_sessions_survive_conversation_end(store):
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 10000
+    t_end = t0 + 500
+
+    named = hook_report('claude', {
+        'hook_event_name': 'UserPromptSubmit', 'session_id': 'named-main',
+        'cwd': '/work/repo', 'agent_origin': 'Terminal',
+    })
+    diff_cwd = hook_report('claude', {
+        'hook_event_name': 'PreToolUse', 'agent_id': 'diff-cwd', 'tool_name': 'Bash',
+        'cwd': '/work/other', 'agent_origin': 'Terminal',
+    })
+    diff_provider = hook_report('cursor', {
+        'hook_event_name': 'PreToolUse', 'agent_id': 'diff-provider', 'tool_name': 'shell',
+        'cwd': '/work/repo', 'agent_origin': 'Terminal',
+    })
+    diff_origin = hook_report('claude', {
+        'hook_event_name': 'PreToolUse', 'agent_id': 'diff-origin', 'tool_name': 'Bash',
+        'cwd': '/work/repo', 'agent_origin': 'VS Code',
+    })
+    newer_burst = hook_report('claude', {
+        'hook_event_name': 'PreToolUse', 'agent_id': 'newer-burst', 'tool_name': 'Bash',
+        'cwd': '/work/repo', 'agent_origin': 'Terminal',
+    })
+    t3_anon = hook_report('claude', {
+        'hook_event_name': 'PreToolUse', 'agent_id': 't3-anon', 'tool_name': 'Bash',
+        'cwd': '/work/repo', 'agent_origin': 'Terminal', 't3_link': 't3code://threads/env-1/thread-a',
+    })
+
+    store.submit(named, observed_at=t0)
+    store.submit(diff_cwd, observed_at=t0 + 100)
+    store.submit(diff_provider, observed_at=t0 + 100)
+    store.submit(diff_origin, observed_at=t0 + 100)
+    store.submit(t3_anon, observed_at=t0 + 100)
+    store.submit(newer_burst, observed_at=t_end + 1000)
+
+    store.submit(
+        hook_report('claude', {'hook_event_name': 'Stop', 'session_id': 'named-main', 'cwd': '/work/repo', 'agent_origin': 'Terminal'}),
+        observed_at=t_end,
+    )
+    assert len(store.statuses()) == 6
+    cleared_scopes = {event['scope'] for _, event in store.pending_events('phone') if event['status']['state'] == 'clear'}
+    assert not cleared_scopes
+
+    # Ending a T3-linked named session must not close a different t3_link or a non-T3 anonymous session.
+    t3_named = hook_report('claude', {
+        'hook_event_name': 'UserPromptSubmit', 'session_id': 'named-t3-b',
+        'cwd': '/work/repo', 't3_link': 't3code://threads/env-1/thread-b',
+    })
+    non_t3_anon = hook_report('claude', {
+        'hook_event_name': 'PreToolUse', 'agent_id': 'non-t3', 'tool_name': 'Bash',
+        'cwd': '/work/repo',
+    })
+    store.submit(t3_named, observed_at=t0 + 100)
+    store.submit(non_t3_anon, observed_at=t0 + 200)
+    store.submit(
+        hook_report('claude', {
+            'hook_event_name': 'SessionEnd', 'session_id': 'named-t3-b',
+            'cwd': '/work/repo', 't3_link': 't3code://threads/env-1/thread-b',
+        }),
+        observed_at=t_end + 2000,
+    )
+    cleared_scopes = {event['scope'] for _, event in store.pending_events('phone') if event['status']['state'] == 'clear'}
+    assert t3_anon['scope'] not in cleared_scopes
+    assert non_t3_anon['scope'] not in cleared_scopes
+    assert len(store.statuses()) == 8
+
+
+def test_non_ending_and_subagent_events_do_not_close_anonymous_sessions(store):
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    anon = hook_report('claude', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+    store.submit(anon, observed_at=t0)
+
+    for offset, payload in enumerate([
+        {'hook_event_name': 'SessionStart', 'session_id': 'named-1', 'cwd': '/work/repo'},
+        {'hook_event_name': 'SubagentStop', 'session_id': 'named-1', 'cwd': '/work/repo'},
+        {'hook_event_name': 'Stop', 'session_id': 'named-1', 'agent_id': 'sub-1', 'cwd': '/work/repo'},
+        {'hook_event_name': 'SessionEnd', 'session_id': 'named-1', 'agent_id': 'sub-1', 'cwd': '/work/repo'},
+    ], start=1):
+        store.submit(hook_report('claude', payload), observed_at=t0 + offset * 100)
+        assert len(store.statuses()) == 2
+        assert all(
+            not (event['scope'] == anon['scope'] and event['status']['state'] == 'clear')
+            for _, event in store.pending_events('phone')
+        )
+
+
+def test_concurrent_active_named_session_protects_anonymous_leftover_until_last_ends(store):
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    session_a = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'session-a', 'cwd': '/work/repo'})
+    session_b = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'session-b', 'cwd': '/work/repo'})
+    anon = hook_report('claude', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+    store.submit(session_a, observed_at=t0)
+    store.submit(session_b, observed_at=t0 + 100)
+    store.submit(anon, observed_at=t0 + 200)
+    assert len(store.statuses()) == 3
+
+    # Ending only session-a leaves session-b active, so the anonymous leftover stays live.
+    store.submit(hook_report('claude', {'hook_event_name': 'Stop', 'session_id': 'session-a', 'cwd': '/work/repo'}), observed_at=t0 + 300)
+    assert len(store.statuses()) == 3
+    assert all(
+        not (event['scope'] == anon['scope'] and event['status']['state'] == 'clear')
+        for _, event in store.pending_events('phone')
+    )
+
+    # Once session-b ends as well, the anonymous leftover is cleared.
+    store.submit(hook_report('claude', {'hook_event_name': 'SessionEnd', 'session_id': 'session-b', 'cwd': '/work/repo'}), observed_at=t0 + 400)
+    assert {row.session_id for row in store.statuses()} == {'session-a', 'session-b'}
+    assert {row.session_id for row in store.statuses(include_closed=True)} == {'session-a', 'session-b'}
+    cleared = [event for _, event in store.pending_events('phone') if event['scope'] == anon['scope']]
+    assert cleared[-1]['status']['state'] == 'clear'
+
+
+def test_stale_named_session_does_not_block_anonymous_leftover_cleanup(store):
+    from sidepulse.program_status import ACTIVE_NAMED_SESSION_WINDOW_MS
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    stale_ts = now_ms - ACTIVE_NAMED_SESSION_WINDOW_MS - 60000
+    stale_named = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'stale-named', 'cwd': '/work/repo'})
+    current_named = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'current-named', 'cwd': '/work/repo'})
+    anon = hook_report('claude', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+
+    store.submit(stale_named, observed_at=stale_ts)
+    store.submit(current_named, observed_at=now_ms - 5000)
+    store.submit(anon, observed_at=now_ms - 4000)
+    assert len(store.statuses()) == 3
+
+    store.submit(hook_report('claude', {'hook_event_name': 'SessionEnd', 'session_id': 'current-named', 'cwd': '/work/repo'}), observed_at=now_ms - 1000)
+    assert {row.session_id for row in store.statuses()} == {'stale-named', 'current-named'}
+    cleared = [event for _, event in store.pending_events('phone') if event['scope'] == anon['scope']]
+    assert cleared[-1]['status']['state'] == 'clear'
+
+
+def test_plain_clear_after_subagent_stop_still_closes_anonymous_leftover(store):
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    named = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'parent-1', 'cwd': '/work/repo'})
+    anon = hook_report('claude', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+
+    store.submit(named, observed_at=t0)
+    store.submit(anon, observed_at=t0 + 100)
+    store.submit(hook_report('claude', {'hook_event_name': 'SubagentStop', 'session_id': 'parent-1', 'cwd': '/work/repo'}), observed_at=t0 + 200)
+    assert len(store.statuses()) == 2
+
+    store.submit({'v': 1, 'type': 'program_status', 'scope': named['scope'], 'status': {'state': 'clear'}}, observed_at=t0 + 300)
+    assert not store.statuses()
+    cleared = [event for _, event in store.pending_events('phone') if event['scope'] == anon['scope']]
+    assert cleared[-1]['status']['state'] == 'clear'
+
+
+def test_t3_thread_placeholder_cleared_on_hook_link_and_delayed_submit(store):
+    from sidepulse.program_status import _anonymous_hook_scope, hook_scope
+
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    link_1 = 't3code://threads/env-1/thread-1'
+    placeholder_1 = {
+        'v': 1,
+        'type': 'program_status',
+        'scope': hook_scope('antigravity', 'thread-1'),
+        'status': {'state': 'working'},
+        'context': {'provider': 'antigravity', 'origin': 'Antigravity in T3 Code', 't3_link': link_1},
+    }
+    anon_t3_initial = hook_report('antigravity', {
+        'hook_event_name': 'PreToolUse', 'tool_name': 'view_file', 'cwd': '/work/repo',
+    })
+    anon_t3 = hook_report('antigravity', {
+        'hook_event_name': 'PreToolUse', 'tool_name': 'view_file', 'cwd': '/work/repo', 't3_link': link_1,
+    })
+    assert anon_t3['scope'] == _anonymous_hook_scope(anon_t3['context'])
+    native_1 = hook_report('antigravity', {
+        'hook_event_name': 'PreToolUse', 'session_id': 'conv-1', 'tool_name': 'view_file', 'cwd': '/work/repo',
+    })
+
+    store.submit(placeholder_1, observed_at=t0)
+    store.submit(anon_t3_initial, observed_at=t0 + 50)
+    store.submit(anon_t3, observed_at=t0 + 100)
+    store.submit(native_1, observed_at=t0 + 200)
+    assert len(store.statuses()) == 3
+
+    # Delayed T3 report learns session_id='conv-1' and merges t3_link into native_1's session:
+    # clears placeholder_1 without clearing anon_t3 while conv-1 is still active.
+    delayed_t3 = {
+        'v': 1,
+        'type': 'program_status',
+        'scope': hook_scope('antigravity', 'conv-1'),
+        'status': {'state': 'working'},
+        'context': {
+            'provider': 'antigravity',
+            'session_id': 'conv-1',
+            'origin': 'Antigravity in T3 Code',
+            't3_link': link_1,
+        },
+    }
+    store.submit(delayed_t3, observed_at=t0 + 150)
+    assert len(store.statuses()) == 2
+    assert {row.agent_id for row in store.statuses()} == {
+        store._session_identity(('local', store.publisher, native_1['scope'])),
+        store._session_identity(('local', store.publisher, anon_t3['scope'])),
+    }
+    assert any(row.session_id == 'conv-1' and row.t3_link == link_1 for row in store.statuses())
+    cleared_1 = [event for _, event in store.pending_events('phone') if event['scope'] == placeholder_1['scope']]
+    assert cleared_1[-1]['status']['state'] == 'clear'
+    assert all(
+        not (event['scope'] == anon_t3['scope'] and event['status']['state'] == 'clear')
+        for _, event in store.pending_events('phone')
+    )
+
+    # Normal (non-delayed) update linking a native session also clears an unmerged placeholder.
+    link_2 = 't3code://threads/env-1/thread-2'
+    placeholder_2 = {
+        'v': 1,
+        'type': 'program_status',
+        'scope': hook_scope('antigravity', 'thread-2'),
+        'status': {'state': 'working'},
+        'context': {'provider': 'antigravity', 'origin': 'Antigravity in T3 Code', 't3_link': link_2},
+    }
+    native_2 = hook_report('antigravity', {'hook_event_name': 'PreInvocation', 'session_id': 'conv-2', 'cwd': '/work/repo'})
+    native_2_linked = hook_report('antigravity', {'hook_event_name': 'PostToolUse', 'session_id': 'conv-2', 'cwd': '/work/repo', 't3_link': link_2})
+    store.submit(placeholder_2, observed_at=t0 + 300)
+    store.submit(native_2, observed_at=t0 + 400)
+    store.submit(native_2_linked, observed_at=t0 + 500)
+    assert len([row for row in store.statuses() if row.t3_link == link_2]) == 1
+    assert any(row.session_id == 'conv-2' and row.t3_link == link_2 for row in store.statuses())
+    cleared_2 = [event for _, event in store.pending_events('phone') if event['scope'] == placeholder_2['scope']]
+    assert cleared_2[-1]['status']['state'] == 'clear'
+
+
+def test_whitespace_only_cwd_does_not_match_anonymous_leftovers(store):
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    named = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'ws-named', 'cwd': '   '})
+    anon = hook_report('claude', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': '   '})
+    store.submit(named, observed_at=t0)
+    store.submit(anon, observed_at=t0 + 100)
+    store.submit(hook_report('claude', {'hook_event_name': 'SessionEnd', 'session_id': 'ws-named', 'cwd': '   '}), observed_at=t0 + 200)
+    assert len(store.statuses()) == 2
+    assert all(
+        not (event['scope'] == anon['scope'] and event['status']['state'] == 'clear')
+        for _, event in store.pending_events('phone')
+    )
+
+
+def test_blocked_anonymous_leftover_survives_conversation_end(store):
+    t0 = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+    named = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'named-block', 'cwd': '/work/repo'})
+    blocked_cwd = hook_report('claude', {'hook_event_name': 'PermissionRequest', 'tool_name': 'Bash', 'cwd': '/work/repo'})
+    store.submit(named, observed_at=t0)
+    store.submit(blocked_cwd, observed_at=t0 + 100)
+    store.submit(hook_report('claude', {'hook_event_name': 'Stop', 'session_id': 'named-block', 'cwd': '/work/repo'}), observed_at=t0 + 200)
+    assert len(store.statuses()) == 2
+
+    link = 't3code://threads/env-1/thread-blocked'
+    named_t3 = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'named-t3-block', 'cwd': '/work/t3'})
+    blocked_t3 = hook_report('claude', {'hook_event_name': 'PermissionRequest', 'agent_id': 'anon-t3', 'tool_name': 'Bash', 'cwd': '/work/other'})
+    store.submit(named_t3, observed_at=t0 + 300)
+    store.submit(blocked_t3, observed_at=t0 + 350)
+    store.submit(hook_report('claude', {'hook_event_name': 'PreToolUse', 'session_id': 'named-t3-block', 'tool_name': 'Read', 'cwd': '/work/t3', 't3_link': link}), observed_at=t0 + 400)
+    store.submit(hook_report('claude', {'hook_event_name': 'PermissionRequest', 'agent_id': 'anon-t3', 'tool_name': 'Bash', 'cwd': '/work/other', 't3_link': link}), observed_at=t0 + 450)
+    store.submit(hook_report('claude', {'hook_event_name': 'SessionEnd', 'session_id': 'named-t3-block', 'cwd': '/work/t3', 't3_link': link}), observed_at=t0 + 500)
+
+    assert len(store.statuses()) == 4
+    blocked_scopes = {blocked_cwd['scope'], blocked_t3['scope']}
+    assert all(
+        not (event['scope'] in blocked_scopes and event['status']['state'] == 'clear')
+        for _, event in store.pending_events('phone')
+    )

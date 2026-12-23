@@ -576,7 +576,11 @@ def parse_log_line(provider: str, line: str) -> HookEvent | None:
         cwd=(
             _first_string(normalized_raw, "project_path", "projectPath", "cwd")
             if provider == "junie"
-            else _first_string(normalized_raw, "cwd", "workspaceRoot")
+            else (
+                (_workspace_root_cwd(normalized_raw) or _first_string(normalized_raw, "cwd"))
+                if normalized_raw.get("cursor_version")
+                else (_first_string(normalized_raw, "cwd") or _workspace_root_cwd(normalized_raw))
+            )
         ),
         tool_name=_first_string(normalized_raw, "tool_name", "toolName"),
         message=_first_string(
@@ -719,6 +723,16 @@ def _dedupe_paths(paths: list[Path]) -> tuple[Path, ...]:
         seen.add(key)
         result.append(path)
     return tuple(result)
+
+
+def _workspace_root_cwd(data: dict[str, Any]) -> str | None:
+    for key in ("workspace_roots", "workspaceRoots"):
+        roots = data.get(key)
+        if isinstance(roots, list):
+            for root in roots:
+                if isinstance(root, str) and root:
+                    return root
+    return _first_string(data, "workspace_root", "workspaceRoot")
 
 
 def _string_or_none(value: Any) -> str | None:

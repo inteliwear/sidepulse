@@ -73,6 +73,8 @@ def test_installed_commands_report_native_lifecycle(tmp_path, daemon):
         ("PreToolUse", {"toolCall": {"name": "ask_permission"}}, "blocked"),
         ("Stop", {"terminationReason": "model_stop", "fullyIdle": False}, "working"),
         ("Stop", {"terminationReason": "error", "error": "Connection lost"}, "error"),
+        ("Stop", {"terminationReason": "USER_CANCELED"}, "idle"),
+        ("Stop", {"terminationReason": "ERROR"}, "error"),
         ("Stop", {"terminationReason": "model_stop", "fullyIdle": True}, "done"),
     ]:
         entry = group[event][0]
@@ -153,3 +155,92 @@ def test_keyboard_search_uses_current_title_and_detects_duplicates(tmp_path):
         db.commit()
         assert conversation_search_title("one", path) == ("Renamed", "")
         assert conversation_search_title("absent", path) == ("", "")
+
+
+def test_stop_termination_reason_normalization():
+    base = {
+        "conversationId": "session-1",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": "/a/antigravity-cli/brain/session-1/log",
+    }
+    canceled = normalize_payload("Stop", {**base, "terminationReason": "USER_CANCELED"})
+    assert canceled == {
+        "hook_event_name": "Interrupt",
+        "session_id": "session-1",
+        "agent_origin": "Antigravity CLI",
+        "cwd": "/work/example",
+    }
+    canceled_lower = normalize_payload("Stop", {**base, "terminationReason": "user_canceled"})
+    assert canceled_lower["hook_event_name"] == "Interrupt"
+    cancelled_double_l = normalize_payload("Stop", {**base, "terminationReason": "  USER_CANCELLED  "})
+    assert cancelled_double_l["hook_event_name"] == "Interrupt"
+
+    upper_error = normalize_payload("Stop", {**base, "terminationReason": "ERROR"})
+    assert upper_error == {
+        "hook_event_name": "StopFailure",
+        "session_id": "session-1",
+        "agent_origin": "Antigravity CLI",
+        "cwd": "/work/example",
+        "error_details": "ERROR",
+    }
+    max_steps = normalize_payload("Stop", {**base, "terminationReason": "MAX_STEPS_EXCEEDED"})
+    assert max_steps["hook_event_name"] == "StopFailure"
+    assert max_steps["error_details"] == "MAX_STEPS_EXCEEDED"
+
+
+def test_antigravity_hook_lifecycle_for_user_canceled_and_uppercase_error(tmp_path, monkeypatch, capsys):
+    from sidepulse.models import AgentMode
+    from sidepulse.program_presentation import ProgramMonitor
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SIDEPULSE_DISABLE_EVENT_SOCKET", raising=False)
+
+    state = ProgramState(publisher="test-sidepulse")
+    monitor = ProgramMonitor(state)
+    log = tmp_path / "antigravity.jsonl"
+    base = {
+        "conversationId": "session-cancel",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": "/a/antigravity-cli/brain/session-cancel/log",
+    }
+
+    monkeypatch.setattr("sidepulse.program_transport.submit_status", lambda report, **kw: state.submit(report))
+    monkeypatch.setattr("sidepulse.hook.write_hook_status_audit", lambda *args, **kwargs: None)
+
+    def run_hook(event, extra):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({**base, **extra})))
+        assert hook_log_main("antigravity", log, event=event) == 0
+        return json.loads(capsys.readouterr().out)
+
+    try:
+        assert run_hook("PreInvocation", {"lastUserInput": "Run checks"}) == {}
+        assert run_hook("PreToolUse", {"toolCall": {"name": "view_file"}}) == {"decision": "allow"}
+        assert monitor.snapshot().aggregate.mode == AgentMode.TOOL_RUNNING
+        assert monitor.snapshot().aggregate.active_count == 1
+
+        assert run_hook("Stop", {"terminationReason": "USER_CANCELED"}) == {}
+        (status,) = state.statuses()
+        assert status.provider == "antigravity"
+        assert status.session_id == "session-cancel"
+        assert status.mode == AgentMode.IDLE_READY
+        assert status.event_name == "Interrupt"
+        assert state.pending_events("test-device")[-1][1]["status"]["state"] == "idle"
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.mode == AgentMode.IDLE_READY
+        assert snapshot.aggregate.active_count == 0
+
+        assert run_hook("PreInvocation", {"lastUserInput": "Retry task"}) == {}
+        assert monitor.snapshot().aggregate.mode == AgentMode.WORKING
+
+        assert run_hook("Stop", {"terminationReason": "ERROR"}) == {}
+        (status,) = state.statuses()
+        assert status.mode == AgentMode.BLOCKED_ERROR
+        assert status.event_name == "StopFailure"
+        assert status.message == "ERROR"
+        assert state.pending_events("test-device")[-1][1]["status"]["state"] == "error"
+        snapshot = monitor.snapshot()
+        assert snapshot.aggregate.mode == AgentMode.BLOCKED_ERROR
+        assert snapshot.aggregate.active_count == 1
+    finally:
+        state.close()
