@@ -333,6 +333,22 @@ class AdvancedAutosaveTests(StatusBarTestCase):
             context.start()
             self.addCleanup(context.stop)
 
+    def test_update_preferences_save_independently(self):
+        """Changing firmware checks must refresh already connected devices."""
+        app = self.target.settings_buttons["check_app_updates"]
+        firmware = self.target.settings_buttons["check_firmware_updates"]
+        self.target.firmware_roots = (Path("/Volumes/SidePulse"),)
+        app.setState_(sb.NSOffState)
+        firmware.setState_(sb.NSOnState)
+        self.target.setUpdateChecks_(app)
+        self.assertFalse(self.saved[-1].check_app_updates)
+        self.assertTrue(self.saved[-1].check_firmware_updates)
+        self.assertTrue(self.target.firmware_roots)
+        firmware.setState_(sb.NSOffState)
+        self.target.setUpdateChecks_(firmware)
+        self.assertFalse(self.saved[-1].check_firmware_updates)
+        self.assertEqual(self.target.firmware_roots, ())
+
     def edit(self, key, value):
         field = self.target.settings_fields[key]
         field.selectText_(None)
@@ -493,6 +509,17 @@ class FirmwareMenuTests(StatusBarTestCase):
         self.assertEqual(str(upgrade.action()), "upgradeFirmware:")
         self.assertEqual(upgrade.representedObject(), str(self.device.root))
         self.assertTrue(upgrade.target().respondsToSelector_(upgrade.action()))
+
+    def test_disabled_checks_hide_late_upgrade_results(self):
+        """A worker started before disabling checks can still return an update."""
+        original = self.controller.settings
+        self.addCleanup(setattr, self.controller, "settings", original)
+        self.controller.settings = replace(original, check_firmware_updates=False)
+        menu = self.menu(FirmwareStatus(self.firmware_device, "1.1.14"))
+        titles = [item.title() for item in walk_menu(menu)]
+        self.assertIn("Firmware 1.1.0 · Dot rev5", titles)
+        self.assertIn("Firmware update checks off", titles)
+        self.assertNotIn("Upgrade to 1.1.14…", titles)
 
     def test_equal_or_newer_firmware_has_no_upgrade(self):
         for latest in ("1.1.0", "1.0.5"):

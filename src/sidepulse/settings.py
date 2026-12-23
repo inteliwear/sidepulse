@@ -405,6 +405,8 @@ class AgentMonitorSettings:
     history_timeframe_seconds: float = DEFAULT_HISTORY_TIMEFRAME_SECONDS
     setup_screen_completed: bool = False
     show_menu_bar_icon: bool = True
+    check_app_updates: bool = True
+    check_firmware_updates: bool = True
     phone_session_sync: dict[str, bool] = field(default_factory=dict)
     antigravity_access_explained: bool = False
     dark_hours: DarkHours = field(default_factory=DarkHours)
@@ -883,6 +885,8 @@ class AgentMonitorSettings:
         return {
             "led_display": self.led_display,
             "show_menu_bar_icon": self.show_menu_bar_icon,
+            "check_app_updates": self.check_app_updates,
+            "check_firmware_updates": self.check_firmware_updates,
             "dark_hours": {**asdict(self.dark_hours), "weekdays": list(self.dark_hours.weekdays)},
             "antigravity_access_explained": self.antigravity_access_explained,
             "t3code_enabled": self.t3code_enabled,
@@ -1044,6 +1048,8 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
         antigravity_access_explained=_bool_setting(data.get("antigravity_access_explained"), False),
         dark_hours=DarkHours.from_dict(data.get("dark_hours")),
         show_menu_bar_icon=_bool_setting(data.get("show_menu_bar_icon"), True),
+        check_app_updates=_bool_setting(data.get("check_app_updates"), True),
+        check_firmware_updates=_bool_setting(data.get("check_firmware_updates"), True),
         phone_session_sync={
             key: value for key, value in phone_session_sync.items()
             if isinstance(key, str) and isinstance(value, bool)

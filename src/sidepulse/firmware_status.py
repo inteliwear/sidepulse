@@ -34,7 +34,7 @@ class FirmwareStatusReader:
         self.retry_at = 0.0
         self.targets: set[firmware.FirmwareTarget] = set()
 
-    def read(self, roots: tuple[Path, ...]) -> dict[Path, FirmwareStatus]:
+    def read(self, roots: tuple[Path, ...], *, check_updates: bool = True) -> dict[Path, FirmwareStatus]:
         result = {}
         targets = set()
         for root in roots:
@@ -46,6 +46,9 @@ class FirmwareStatusReader:
                 result[root] = FirmwareStatus(device=device)
             except (firmware.FirmwareError, OSError) as exc:
                 result[root] = FirmwareStatus(device=device, error=str(exc))
+        # Keep the installed version visible without consulting GitHub or cached releases.
+        if not check_updates:
+            return result
         if targets and (not targets <= self.targets or time.monotonic() >= self.retry_at):
             try:
                 self.latest = firmware.latest_versions(targets)

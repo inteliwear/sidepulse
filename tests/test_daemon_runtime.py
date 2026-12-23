@@ -435,3 +435,19 @@ def test_sleep_switch_is_applied_by_runtime_not_socket_threads(background):
     daemon_command({'type':'output_control','keep_awake_enabled':True},path=b.path)
     b.tick(102)
     assert b.runtime.keep_awake.process_running()
+
+
+def test_app_checks_follow_settings_from_first_poll(background):
+    """A disabled daemon must skip checks even when no cached result exists."""
+    checks = []
+    background.runtime.app_updates = SimpleNamespace(
+        state={'status': 'available'}, check_if_due=lambda: checks.append(background.clock.now))
+    background.settings.return_value = replace(background.settings.return_value, check_app_updates=False)
+    background.tick(100)
+    assert not checks
+    assert background.runtime.snapshot()['app_update']['status'] == 'disabled'
+
+    background.settings.return_value = replace(background.settings.return_value, check_app_updates=True)
+    background.tick(101)
+    assert checks == [101]
+    assert background.runtime.snapshot()['app_update']['status'] == 'available'
