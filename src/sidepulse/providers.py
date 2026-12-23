@@ -94,7 +94,20 @@ JUNIE_MONITOR_EVENTS = tuple(
 
 ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop")
 
-LOG_HOOK_PROVIDERS = ("codex", "claude", "grok", "cursor", "junie", "antigravity")
+# Devin ignores every hook in its own config if the file names an event it does not know.
+DEVIN_EVENTS = (
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PermissionRequest",
+    "PreCompact",
+    "PostCompact",
+    "Stop",
+    "SessionEnd",
+)
+
+LOG_HOOK_PROVIDERS = ("codex", "claude", "grok", "cursor", "junie", "antigravity", "devin")
 HOOK_PROVIDERS = (*LOG_HOOK_PROVIDERS, "opencode", "herdr")
 AGENT_INTEGRATIONS = (*HOOK_PROVIDERS, "t3code")
 OPENCODE_PLUGIN_MARKER = "// Managed by SidePulse: `sidepulse setup` replaces this file and"
@@ -163,6 +176,7 @@ def detect_provider_configs(home: Path | None = None) -> list[ProviderConfig]:
         detect_cursor_config(home),
         detect_junie_config(home),
         detect_antigravity_config(home),
+        detect_devin_config(home),
         detect_opencode_config(home),
         detect_herdr_config(home),
     ]
@@ -449,6 +463,43 @@ def detect_junie_config(home: Path | None = None) -> ProviderConfig:
     )
 
 
+def default_devin_config_path(home: Path | None = None) -> Path:
+    base = os.environ.get("APPDATA" if os.name == "nt" else "XDG_CONFIG_HOME")
+    if home is None and base:
+        return Path(base).expanduser() / "devin" / "config.json"
+    return (home or Path.home()) / ".config" / "devin" / "config.json"
+
+
+def detect_devin_config(home: Path | None = None) -> ProviderConfig:
+    config_path = default_devin_config_path(home)
+    try:
+        text = config_path.read_text(encoding="utf-8")
+        # Devin allows comments. Strings match first, so "https://" survives.
+        data = json.loads(re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', r"\1 ", text, flags=re.DOTALL))
+    except (OSError, ValueError):
+        data = {}
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    hook_events: list[str] = []
+    paths: list[Path] = []
+    if isinstance(hooks, dict):
+        for event_name in DEVIN_EVENTS:
+            entries = hooks.get(event_name)
+            if not isinstance(entries, list):
+                continue
+            managed_entries = [entry for entry in entries if _entry_has_sidepulse_hook(entry)]
+            if managed_entries:
+                hook_events.append(event_name)
+                paths.extend(_paths_from_hook_entries(managed_entries))
+    return ProviderConfig(
+        "devin",
+        config_path,
+        config_path.exists(),
+        bool(hook_events),
+        tuple(sorted(hook_events)),
+        _dedupe_paths(paths),
+    )
+
+
 def default_opencode_plugin_path(home: Path | None = None) -> Path:
     if home is None and os.environ.get("XDG_CONFIG_HOME"):
         base = Path(os.environ["XDG_CONFIG_HOME"]).expanduser()
@@ -526,6 +577,8 @@ def detect_log_path(provider: str, home: Path | None = None) -> Path:
         config = detect_antigravity_config(home)
     elif provider == "junie":
         config = detect_junie_config(home)
+    elif provider == "devin":
+        config = detect_devin_config(home)
     else:
         config = ProviderConfig(provider, default_log_path(provider, home), False, False, (), ())
     if config.log_paths:

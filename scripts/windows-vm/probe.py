@@ -63,6 +63,7 @@ class Probe:
         # Product configuration belongs only to this harness directory. This
         # also gives CI the same isolation as the disposable VM test account.
         self.env = {**os.environ, 'USERPROFILE': str(self.home), 'HOME': str(self.home),
+                    'APPDATA': str(self.home / 'AppData/Roaming'),
                     'XDG_CONFIG_HOME': str(self.home / '.config'),
                     'XDG_STATE_HOME': str(self.home / '.local/state'),
                     'XDG_DATA_HOME': str(self.home / '.local/share'),
