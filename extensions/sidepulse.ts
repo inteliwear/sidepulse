@@ -9,32 +9,44 @@ export default function sidepulse(pi: ExtensionAPI) {
   let state: State = "idle";
   let failed = false;
   let blocked: "permission" | "question" | undefined;
-  let lastReport: string | undefined;
-  let pending: string[] | undefined;
+  let acknowledged: string | undefined;
+  let desired: { key: string; args: string[] } | undefined;
   let sending: Promise<void> | undefined;
   let closed = false;
 
   async function send() {
     // Serialize submissions so a slow working report cannot overwrite done or clear.
-    while (pending) {
-      const args = pending;
-      pending = undefined;
-      try {
-        await pi.exec("sidepulse", args, { timeout: 1000, maxBuffer: 8192 });
-      } catch {
-        // Best effort: a missing CLI or unavailable daemon must not interrupt Pi.
+    while (desired && desired.key !== acknowledged) {
+      const target = desired;
+      for (let attempt = 0; attempt < 2 && desired === target; attempt++) {
+        try {
+          const result = await pi.exec("sidepulse", target.args, { timeout: 1000, maxBuffer: 8192 });
+          if (result.code === 0) {
+            acknowledged = target.key;
+            break;
+          }
+        } catch {
+          // Best effort: a missing CLI or unavailable daemon must not interrupt Pi.
+        }
+        // A failed CLI call might still have reached the daemon before it timed out.
+        acknowledged = undefined;
+        if (attempt === 0 && desired === target) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 150));
+        }
       }
+      if (desired === target) break;
     }
     sending = undefined;
   }
 
   function report(next: State, kind?: typeof blocked) {
     const key = kind ?? next;
-    if (key === lastReport) return;
-    lastReport = key;
-    pending = ["report", "--scope", scope, "--app", "pi", "--state", next];
-    if (kind) pending.push("--kind", kind);
-    sending ??= Promise.resolve().then(send);
+    if (desired?.key !== key) {
+      const args = ["report", "--scope", scope, "--app", "pi", "--state", next];
+      if (kind) args.push("--kind", kind);
+      desired = { key, args };
+    }
+    if (key !== acknowledged) sending ??= Promise.resolve().then(send);
   }
 
   function update() {
@@ -68,7 +80,7 @@ export default function sidepulse(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     closed = true;
-    if (lastReport) report("clear");
+    if (desired) report("clear");
     await sending;
   });
 }
