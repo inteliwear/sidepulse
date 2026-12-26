@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-type State = "idle" | "working" | "blocked" | "done" | "error" | "clear";
+type Outcome = "idle" | "done" | "error";
+type State = Outcome | "working" | "blocked" | "clear";
 
 export default function sidepulse(pi: ExtensionAPI) {
   // Distinguish concurrent Pi instances, even when they resume the same session.
   const scope = `pi-${randomUUID()}`;
-  let state: State = "idle";
-  let failed = false;
+  let state: Outcome | "working" = "idle";
+  let runOutcome: Outcome = "done";
+  let compacting = false;
   let blocked: "permission" | "question" | undefined;
   let acknowledged: string | undefined;
   let desired: { key: string; args: string[] } | undefined;
@@ -50,22 +52,46 @@ export default function sidepulse(pi: ExtensionAPI) {
   }
 
   function update() {
-    if (!closed) report(blocked ? "blocked" : state, blocked);
+    if (!closed) report(blocked ? "blocked" : compacting ? "working" : state, blocked);
   }
 
   pi.on("agent_start", () => {
-    failed = false;
+    runOutcome = "done";
     state = "working";
     update();
   });
 
   pi.on("message_end", (event) => {
-    if (event.message.role === "assistant") failed = event.message.stopReason === "error";
+    if (event.message.role === "assistant") {
+      runOutcome = event.message.stopReason === "error" ? "error" : "done";
+    }
   });
 
   pi.on("agent_settled", (event) => {
-    state = event.aborted ? "idle" : failed ? "error" : "done";
+    state = event.aborted ? "idle" : runOutcome;
     update();
+  });
+
+  pi.on("session_before_compact", () => {
+    compacting = true;
+    update();
+  });
+
+  function finishCompaction(reason: string, outcome: Outcome) {
+    compacting = false;
+    if (reason === "manual") {
+      state = outcome;
+    } else if (outcome !== "done") {
+      // Automatic compaction can be part of a run: let agent_settled report its outcome.
+      if (state === "working") runOutcome = outcome;
+      else state = outcome;
+    }
+    update();
+  }
+
+  pi.on("session_compact", (event) => finishCompaction(event.reason, "done"));
+  pi.on("session_compact_failed", (event) => {
+    finishCompaction(event.reason, event.aborted ? "idle" : "error");
   });
 
   pi.on("ui_prompt_start", (event) => {
