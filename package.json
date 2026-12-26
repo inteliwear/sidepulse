@@ -1,0 +1,13 @@
+{
+  "name": "sidepulse-pi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": ["pi-package"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./extensions/sidepulse.ts"]
+  }
+}

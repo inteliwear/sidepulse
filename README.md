@@ -530,6 +530,18 @@ status updates; the wrapper does not infer status from screen text.
 
 The hook adapter, CLI decoder, or terminal wrapper translates input into JSON; the daemon holds the state, drives physical LEDs, and handles remote delivery. Individual status updates travel through the existing bridge queues to remote computers and updated iOS/Android apps, which account and render locally. Each session has one current state. The updated bridge keeps the latest queued value per source/session, up to 10 items per key for at most 300 seconds, with a 2048-byte request/recovery limit. Senders cap `msg` at 1,024 UTF-8 bytes and shorten it further if needed to fit. See the [protocol and quickstart](docs/protocol/program-status.md), [design plan](docs/design/osc7501-integration-plan.md), and [test strategy](docs/testing/osc7501-testing.md).
 
+### Pi coding agent
+
+With the SidePulse CLI on `PATH`, install the Pi extension from this checkout:
+
+```sh
+pi install git:github.com/inteliwear/sidepulse
+```
+
+The extension uses Pi 1.11's lifecycle events and reports working, waiting for
+input, done, and error states to the local SidePulse service. It clears its status
+when the Pi session closes or switches.
+
 ### Herdr
 
 The bundled plugin supports macOS and Linux with Herdr 0.9.3 or newer.
