@@ -3,19 +3,31 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+from pathlib import Path
+import shutil
+import signal
 import subprocess
+import sys
+import time
 
 from .program_status import KINDS, SEGMENT, StatusError, identifier, session_link_identity
 from .program_transport import daemon_command, submit_status
+from .settings import default_config_dir
 
-REX = ('rex', '--autostart=false', '--timeout=2s')
+REX_BIN_ENV = 'SIDEPULSE_REX_BIN'
+RETRY_SECONDS = 5
 TERMINAL = 'com.superlogical.terminal'
 SCOPE_PREFIX = 'rex-block:'
 PRIORITY = ('error', 'blocked', 'working', 'done', 'idle')
 
 
+def rex_command(*args):
+    return [os.environ.get(REX_BIN_ENV, 'rex'), '--autostart=false', '--timeout=2s', *args]
+
+
 def rex_json(*args):
-    output = subprocess.check_output([*REX, *args], text=True, timeout=5)
+    output = subprocess.check_output(rex_command(*args), text=True, timeout=5)
     return json.loads(output)
 
 
@@ -95,7 +107,7 @@ class RexWatcher:
 
 def watch():
     watcher = RexWatcher(daemon_command({'type': 'get_state'}))
-    with subprocess.Popen([*REX, 'events', '--all', '--json'], stdout=subprocess.PIPE,
+    with subprocess.Popen(rex_command('events', '--all', '--json'), stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, encoding='utf-8') as events:
         try:
             watcher.sync()
@@ -108,3 +120,64 @@ def watch():
             for block_id in tuple(watcher.sent):
                 with contextlib.suppress(OSError, StatusError):
                     watcher.publish(block_id, {'state': 'clear'})
+
+
+def setup_path() -> Path:
+    # Login services need the same path even when launched outside the user's shell.
+    return default_config_dir(Path.home()) / 'rex-watch'
+
+
+def configure(*, uninstall: bool, dry_run: bool) -> None:
+    if os.name != 'posix':
+        raise StatusError('Automatic Rex watching requires macOS or Linux')
+    path = setup_path()
+    if uninstall:
+        if not dry_run:
+            path.unlink(missing_ok=True)
+        return
+    binary = shutil.which('rex')
+    if not binary:
+        raise StatusError('Rex not found on PATH')
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(Path(binary).absolute()) + '\n', encoding='utf-8')
+
+
+class RexSupervisor:
+    def __init__(self):
+        self.process: subprocess.Popen | None = None
+        self.next_start = 0.0
+        self.binary = None
+        if os.name == 'posix':
+            try:
+                self.binary = setup_path().read_text(encoding='utf-8').rstrip('\n')
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeError) as exc:
+                print(f'SidePulse Rex configuration: {exc}', file=sys.stderr)
+
+    def sync(self):
+        if not self.binary or (self.process is not None and self.process.poll() is None):
+            return
+        now = time.monotonic()
+        if now < self.next_start:
+            return
+        self.next_start = now + RETRY_SECONDS
+        command = [sys.executable]
+        if not getattr(sys, 'frozen', False):
+            command += ['-m', 'sidepulse']
+        env = {**os.environ, REX_BIN_ENV: self.binary}
+        # An automatic watcher follows the local default server, not an inherited pane.
+        for name in ('REX_SERVER', 'REX_BLOCK'):
+            env.pop(name, None)
+        self.process = subprocess.Popen([*command, 'rex', 'watch'], env=env)
+
+    def close(self):
+        if self.process is None or self.process.poll() is not None:
+            return
+        self.process.send_signal(signal.SIGINT)
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()

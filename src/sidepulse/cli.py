@@ -180,10 +180,10 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     agent_selection = setup.add_mutually_exclusive_group()
     agent_selection.add_argument(
         "provider",
-        choices=("all", *AGENT_INTEGRATIONS),
+        choices=("all", *AGENT_INTEGRATIONS, "rex"),
         nargs="?",
         default="all",
-        help="Agent integration to enable. Default: all integrations.",
+        help="Agent integration to enable. Rex is opt-in and not included in all.",
     )
     agent_selection.add_argument(
         "--agent",
@@ -976,6 +976,8 @@ def cmd_sidepulse_sdejectguard_logs(args: argparse.Namespace) -> int:
 
 
 def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
+    if args.provider == "rex":
+        return configure_rex(args)
     if getattr(args, "uninstall", False):
         return cmd_uninstall(args)
     providers = selected_hook_providers(args)
@@ -1232,6 +1234,27 @@ def cmd_status_bar(args: argparse.Namespace) -> int:
     print(f"status-bar: {action}")
     print(f"  plist: {result.plist_path}")
     return 0
+
+
+def configure_rex(args: argparse.Namespace) -> int:
+    from . import rex
+    from .service_launch import service_is_running
+
+    try:
+        was_enabled = rex.setup_path().exists()
+        rex.configure(uninstall=args.uninstall, dry_run=args.dry_run)
+    except (OSError, ValueError) as exc:
+        print(f"sidepulse setup rex: {exc}", file=sys.stderr)
+        return 1
+
+    action = "disable" if args.uninstall else "enable"
+    if args.dry_run:
+        print(f"Would {action} automatic Rex watching (no menu bar or agent hooks).")
+        return 0
+    print(f"Automatic Rex watching {'disabled' if args.uninstall else 'enabled'}.")
+    if args.uninstall and (not was_enabled or not service_is_running()):
+        return 0
+    return cmd_sidepulse_service(argparse.Namespace(service_command="start"))
 
 
 def configure_herdr(args: argparse.Namespace) -> int:

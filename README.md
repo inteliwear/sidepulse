@@ -532,16 +532,25 @@ The hook adapter, CLI decoder, or terminal wrapper translates input into JSON; t
 
 ### Rex
 
-To use the native program status already reported by Pi and other OSC 7501
-programs in Rex, run `sidepulse rex watch` in a terminal while the SidePulse
-background service is running. It tracks one status per Rex terminal, clears it
-when Rex removes the status or closes the pane, and does not forward titles or
-messages.
+To automatically use native status from Pi and other OSC 7501 programs in Rex:
 
-Run one watcher per SidePulse service. It doesn't install a login item, start
-Rex, or require the menu-bar app. Stop it with Ctrl+C, and start it again if Rex
-or the SidePulse service restarts. To avoid duplicate sessions, don't also run
-`sidepulse wrap pi` or load the SidePulse Pi extension for the same Rex panes.
+```sh
+sidepulse setup rex
+```
+
+This opts in and starts or restarts the existing SidePulse service. The service
+keeps one watcher connected to the default local Rex server and retries if it
+is unavailable, without starting Rex. No additional login item, menu-bar app, or
+agent hooks are installed. Disable it with `sidepulse setup rex --uninstall`.
+Changing the setting via setup restarts a running service and resets its
+in-memory session list.
+
+The watcher tracks one status per Rex terminal, clears it when Rex removes the
+status or closes the pane, and does not forward titles or messages. To try it
+without opting in, run `sidepulse rex watch` in a terminal while the SidePulse
+service is running. Don't run the foreground watcher and automatic watcher
+at the same time, or also use `sidepulse wrap pi` or the Pi extension for the
+same panes.
 
 ### Herdr
 
