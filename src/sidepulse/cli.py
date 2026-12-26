@@ -136,6 +136,11 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     herdr_commands.add_parser("sync", help="Reconcile agent status when invoked by Herdr.")
     herdr.set_defaults(func=cmd_herdr)
 
+    rex = subparsers.add_parser("rex", help="Read program status from the Rex terminal multiplexer.")
+    rex_commands = rex.add_subparsers(dest="rex_command", required=True)
+    rex_commands.add_parser("watch", help="Forward Rex pane status while this command is running.")
+    rex.set_defaults(func=cmd_rex)
+
     version = subparsers.add_parser("version", help="Print the installed SidePulse version.")
     version.set_defaults(func=cmd_version)
     update = subparsers.add_parser("update", help="Update using the one-command setup installer.")
@@ -1516,6 +1521,19 @@ def cmd_herdr(args: argparse.Namespace) -> int:
         herdr.sync()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"SidePulse Herdr plugin: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_rex(args: argparse.Namespace) -> int:
+    from . import rex
+
+    try:
+        rex.watch()
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"SidePulse Rex watcher: {exc}", file=sys.stderr)
         return 1
     return 0
 
