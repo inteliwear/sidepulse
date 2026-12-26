@@ -556,6 +556,21 @@ reconnects. Use Herdr to open those sessions.
 Use `herdr plugin log list --plugin sidepulse.status` to check plugin errors.
 Use `sidepulse setup herdr --uninstall` to remove it.
 
+### ChatGPT cloud conversations
+
+Conversations that run on OpenAI's servers never fire local Codex hooks. While
+the ChatGPT desktop app is running, the SidePulse service reads the app's local
+thread catalog (`~/.codex/sqlite/codex.db`, read-only) every few seconds and
+shows a cloud conversation as working while its turn is streaming and as
+completed when it finishes. A finished conversation clears once you read it in
+the app. These sessions appear as Codex sessions with the origin **ChatGPT
+Cloud**. No setup or network access is needed.
+
+The catalog carries no question or approval state, so a cloud conversation
+that is waiting for you shows as working or completed, never as Ask. Nothing is
+reported while the desktop app is closed, and conversations that were already
+unread when the service started are not shown.
+
 ## Battery LEDs
 
 Choose battery display, charger wattage, and power-change previews in the macOS

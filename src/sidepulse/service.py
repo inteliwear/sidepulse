@@ -72,6 +72,11 @@ class SidePulseService:
                 target=monitor_remote_herdr, args=(self.stop_event, self.program_state.submit),
                 daemon=True, name="SidePulse Herdr",
             ).start()
+            from .chatgpt_cloud import monitor_chatgpt_cloud
+            threading.Thread(
+                target=monitor_chatgpt_cloud, args=(self.stop_event, self.program_state.submit),
+                daemon=True, name="SidePulse ChatGPT Cloud",
+            ).start()
             while not self.stop_event.is_set():
                 if not self.program_server.running:
                     self.program_server.stop()
