@@ -498,6 +498,35 @@ service on either computer with:
 sidepulse service status
 ```
 
+### Claude Code plugin (cloud sessions)
+
+Claude Code sessions that run in the cloud don't read the hooks `sidepulse setup`
+installs on your computer. The plugin reports those sessions through the same
+relay, and needs nothing installed in the cloud environment except `python3`.
+
+1. Run `sidepulse link` on the computer with your SidePulse and copy the code
+   it prints.
+2. Add the plugin and paste the code when asked for the **SidePulse link code**:
+   - Cloud sessions: add the `inteliwear/sidepulse` marketplace at
+     [claude.ai/customize/plugins](https://claude.ai/customize/plugins), then
+     start a new session.
+   - Another computer or VM:
+
+     ```sh
+     /plugin install sidepulse --marketplace inteliwear/sidepulse
+     ```
+
+3. If the cloud environment limits network access, add `bridge.sidepulse.io`
+   to its allowed domains.
+
+The plugin stays quiet on a computer where the SidePulse background service is
+running, so local sessions aren't reported twice. It reports the main session's
+state (working, waiting for you, done); subagents and tool-level detail come
+only from the installed hooks. Each run appends a line to `report.log` in the
+plugin's data directory (`~/.claude/plugins/data/`), which never contains the
+code. Without the plugin options dialog, set `SIDEPULSE_LINK_CODE` in the
+environment instead.
+
 ## Third-party program status
 
 Report application state with OSC 7501-compatible JSON fields:

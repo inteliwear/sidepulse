@@ -1,0 +1,21 @@
+{
+  "name": "sidepulse",
+  "version": "0.1.0",
+  "description": "Show this Claude Code session on your SidePulse LEDs and linked phone, including sessions running in the cloud. Paste the link code from `sidepulse link` to connect.",
+  "author": {
+    "name": "SidePulse"
+  },
+  "homepage": "https://sidepulse.io",
+  "repository": "https://github.com/inteliwear/sidepulse",
+  "license": "MIT",
+  "keywords": ["sidepulse", "status", "led", "notifications"],
+  "userConfig": {
+    "link_code": {
+      "type": "string",
+      "title": "SidePulse link code",
+      "description": "Run `sidepulse link` on the computer with your SidePulse and paste the code it prints (or the whole `sidepulse link ...` command). Treat it like a password.",
+      "required": true,
+      "sensitive": true
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "sidepulse",
+  "description": "SidePulse status reporting for Claude Code",
+  "owner": {
+    "name": "SidePulse"
+  },
+  "plugins": [
+    {
+      "name": "sidepulse",
+      "source": "./plugins/sidepulse",
+      "description": "Show Claude Code sessions, including cloud sessions, on your SidePulse LEDs and linked phone."
+    }
+  ]
+}
