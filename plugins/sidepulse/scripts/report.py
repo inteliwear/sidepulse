@@ -28,6 +28,7 @@ MAX_MESSAGE_BYTES = 1024
 MAX_TITLE_CHARS = 72
 HEARTBEAT_SECONDS = 60
 LOG_LIMIT_BYTES = 64 * 1024
+LINK_FILE = Path(__file__).resolve().parent / "link-code"
 INPUT_NEEDED = ("waiting for your input", "waiting for input", "needs your input",
                 "needs input", "permission", "approval", "confirm")
 
@@ -52,12 +53,21 @@ def configured_link() -> tuple[str, str] | None:
         link = parse_link(os.environ.get(name))
         if link:
             return link
-    return None
+    try:
+        # scripts/claude-hooks.sh saves the code beside its copy of this script.
+        return parse_link(LINK_FILE.read_text(encoding="utf-8"))
+    except OSError:
+        return None
 
 
 def data_dir() -> Path:
     configured = os.environ.get("CLAUDE_PLUGIN_DATA", "").strip()
-    base = Path(configured) if configured else Path(tempfile.gettempdir()) / f"sidepulse-plugin-{os.getuid()}"
+    if configured:
+        base = Path(configured)
+    elif LINK_FILE.exists():
+        base = LINK_FILE.parent / "data"
+    else:
+        base = Path(tempfile.gettempdir()) / f"sidepulse-plugin-{os.getuid()}"
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     return base
 

@@ -4,6 +4,9 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -137,4 +140,51 @@ def test_every_hook_runs_the_bundled_script():
     for event, entries in hooks.items():
         (hook,) = entries[0]['hooks']
         assert hook['command'] == 'python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/report.py'
-        assert hook.get('async', False) == (event != 'SessionEnd')
+        # A turn or session that ends must be reported before the process can exit.
+        assert hook.get('async', False) == (event not in {'Stop', 'SessionEnd'})
+
+
+REPO = PLUGIN.parents[1]
+
+
+def install(home, *args):
+    env = {**os.environ, 'HOME': str(home), 'SIDEPULSE_RAW_BASE': REPO.as_uri()}
+    for name in ('CLAUDE_CONFIG_DIR', 'SIDEPULSE_LINK_CODE', 'SIDEPULSE_HOOK_DIR'):
+        env.pop(name, None)
+    script = (REPO / 'scripts' / 'claude-hooks.sh').read_text()
+    return subprocess.run(['bash', '-s', '--', *args], input=script, text=True, env=env, capture_output=True)
+
+
+@pytest.mark.skipif(os.name == 'nt' or not shutil.which('curl'), reason='needs bash and curl')
+def test_the_setup_script_installs_hooks_once_and_keeps_other_settings(tmp_path):
+    settings = tmp_path / '.claude' / 'settings.json'
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({'env': {'A': '1'}, 'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'true'}]}]}}))
+    for _ in range(2):
+        result = install(tmp_path, f'sidepulse link {CODE}')
+        assert result.returncode == 0, result.stderr
+    data = json.loads(settings.read_text())
+    assert data['env'] == {'A': '1'}
+    assert [len(data['hooks'][event]) for event in ('Stop', 'SessionStart', 'PreToolUse')] == [2, 1, 1]
+    installed = tmp_path / '.claude' / 'sidepulse'
+    assert (installed / 'report.py').read_text() == (PLUGIN / 'scripts' / 'report.py').read_text()
+    assert (installed / 'link-code').stat().st_mode & 0o077 == 0
+
+    # The installed copy finds the saved code and keeps its log beside itself.
+    command = data['hooks']['Stop'][-1]['hooks'][0]['command']
+    probe = ('import importlib.util as u, sys; s = u.spec_from_file_location("r", sys.argv[1]); '
+             'm = u.module_from_spec(s); s.loader.exec_module(m); print(m.configured_link(), m.data_dir())')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('CLAUDE_PLUGIN', 'SIDEPULSE'))}
+    out = subprocess.run(['python3', '-c', probe, command.split(' ', 1)[1]], env=env, text=True, capture_output=True).stdout
+    assert out.strip() == f"('https://bridge.sidepulse.io', '{CODE}') {installed.resolve() / 'data'}"
+
+
+@pytest.mark.skipif(os.name == 'nt' or not shutil.which('curl'), reason='needs bash and curl')
+def test_a_failed_setup_never_fails_the_session_start(tmp_path):
+    env_home = tmp_path / 'home'
+    env_home.mkdir()
+    env = {**os.environ, 'HOME': str(env_home), 'SIDEPULSE_RAW_BASE': (tmp_path / 'missing').as_uri()}
+    script = (REPO / 'scripts' / 'claude-hooks.sh').read_text()
+    result = subprocess.run(['bash', '-s', '--', CODE], input=script, text=True, env=env, capture_output=True)
+    assert result.returncode == 0 and 'will not be reported' in result.stderr
+    assert not (env_home / '.claude' / 'settings.json').exists()

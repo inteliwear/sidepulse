@@ -1,6 +1,6 @@
 {
   "name": "sidepulse",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Show this Claude Code session on your SidePulse LEDs and linked phone, including sessions running in the cloud. Paste the link code from `sidepulse link` to connect.",
   "author": {
     "name": "SidePulse"

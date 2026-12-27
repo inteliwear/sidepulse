@@ -498,34 +498,41 @@ service on either computer with:
 sidepulse service status
 ```
 
-### Claude Code plugin (cloud sessions)
+### Claude Code cloud sessions
 
 Claude Code sessions that run in the cloud don't read the hooks `sidepulse setup`
-installs on your computer. The plugin reports those sessions through the same
-relay, and needs nothing installed in the cloud environment except `python3`.
+installs on your computer. A one-line installer adds hooks to the cloud
+environment instead. It needs only `python3` and `curl` there: it downloads one
+standard-library script, and each hook posts the session's state through the
+same relay as a linked computer.
 
 1. Run `sidepulse link` on the computer with your SidePulse and copy the code
    it prints.
-2. Add the plugin and paste the code when asked for the **SidePulse link code**:
-   - Cloud sessions: add the `inteliwear/sidepulse` marketplace at
-     [claude.ai/customize/plugins](https://claude.ai/customize/plugins), then
-     start a new session.
-   - Another computer or VM:
+2. In the cloud environment's settings, add this line to the setup script:
 
-     ```sh
-     /plugin install sidepulse --marketplace inteliwear/sidepulse
-     ```
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/inteliwear/sidepulse/main/scripts/claude-hooks.sh | bash -s -- LINK_CODE
+   ```
 
-3. If the cloud environment limits network access, add `bridge.sidepulse.io`
-   to its allowed domains.
+3. Add `bridge.sidepulse.io` to the environment's allowed domains.
+4. Start a new session.
 
-The plugin stays quiet on a computer where the SidePulse background service is
-running, so local sessions aren't reported twice. It reports the main session's
-state (working, waiting for you, done); subagents and tool-level detail come
-only from the installed hooks. Each run appends a line to `report.log` in the
-plugin's data directory (`~/.claude/plugins/data/`), which never contains the
-code. Without the plugin options dialog, set `SIDEPULSE_LINK_CODE` in the
-environment instead.
+The code is a password for your SidePulse, and anyone who can use the
+environment can read its setup script. The installer never fails a session
+start; it prints what went wrong instead. Each hook run appends a line to
+`~/.claude/sidepulse/data/report.log`, which never contains the code.
+
+Sessions report their main state (working, waiting for you, done); subagents
+and tool-level detail come only from the installed hooks. On a computer where
+the SidePulse background service is running the hooks stay quiet, so local
+sessions aren't reported twice.
+
+The same hooks are available as a Claude Code plugin, for another computer or
+VM where SidePulse isn't installed. It asks for the link code when enabled:
+
+```sh
+/plugin install sidepulse --marketplace inteliwear/sidepulse
+```
 
 ## Third-party program status
 
