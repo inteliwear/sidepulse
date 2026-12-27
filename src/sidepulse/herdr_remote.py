@@ -77,6 +77,13 @@ class RemoteHerdrMonitor:
 
             self.retry_at.pop(machine_id, None)
             prefix = "herdr-" + _digest("machine:" + machine_id) + "-"
+
+            def explain(pane_id: str) -> dict:
+                return json.loads(_cli(
+                    self.executable, "--machine", machine_id, "agent", "explain", pane_id, "--json",
+                    timeout=3, stdin=subprocess.DEVNULL,
+                ))
+
             reports = {}
             for agent in agents:
                 terminal_id = agent.get("terminal_id")
@@ -86,7 +93,7 @@ class RemoteHerdrMonitor:
                         or not isinstance(state, str) or state not in STATES):
                     continue
                 scope = terminal_scope(prefix, terminal_id)
-                report = _agent_report(scope, agent)
+                report = _agent_report(scope, agent, explain=explain)
                 report["context"]["origin"] = origin
                 reports[scope] = report
             self.publish(machine_id, reports, ended=True)

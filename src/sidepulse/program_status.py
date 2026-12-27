@@ -21,6 +21,7 @@ SEGMENT = re.compile(r'[A-Za-z0-9_.+-]{1,32}\Z')
 MAX_BYTES = 65536
 MAX_SESSIONS = 64
 RECENT_SESSION_LIMIT = 10
+PROGRAM_ID_PREFIX = 'program:'
 CONTEXT_LIMITS = {'provider': 128, 'session_id': 512, 'agent_id': 512,
                   'cwd': 4096, 'origin': 512, 'display_name': 512, 'tool_name': 512,
                   'mode': 64, 'event_name': 128, 'source_name': 256, 'title': 512, 'title_source': 16,
@@ -206,6 +207,9 @@ def _same_pane_agent(previous: dict, update: dict) -> bool:
 
 
 def _ignore_pane_update(previous: dict, update: dict) -> bool:
+    # An idle resume hook must not mask the first real activity detected by Herdr or OSC.
+    if previous.get('_awaiting_activity') and update['status']['state'] != 'idle':
+        return False
     old_context = previous.get('context', {})
     new_context = update.get('context', {})
     source = new_context.get('event_name')
@@ -324,8 +328,13 @@ class ProgramState:
             herdr_pane = HERDR_SCOPE.fullmatch(scope)
             if herdr_pane and previous and not _same_pane_agent(previous, update):
                 previous = None
+            idle_resume = report.get('_idle_resume') is True and update['status']['state'] == 'idle'
             ignored = (report.get('unless_state') == 'done' and previous is not None
                        and previous['status']['state'] == 'done' and now - previous['updated_at'] <= 1200000)
+            # The resume hook can arrive after the pane has already reported work or a question.
+            if (idle_resume and update.get('context', {}).get('event_name') == 'SessionStart'
+                    and previous and previous['status']['state'] in {'working', 'blocked', 'error'}):
+                ignored = True
             if previous and '_waiting_tool' in previous and report.get('_finished_tool'):
                 # A parallel tool may return while the monitored call is still open.
                 ignored = ignored or report['_finished_tool'] != previous['_waiting_tool']
@@ -355,6 +364,17 @@ class ProgramState:
                 sequence = report.get('seq', update['seq'])
                 if type(sequence) is not int or sequence != update['seq']:
                     raise StatusError('Sequence gap or duplicate; submit without seq locally')
+                # Herdr discovers restored panes without a resume flag. Keep their
+                # identity for reconciliation, but don't count discovery as work.
+                event = update.get('context', {}).get('event_name')
+                awaiting = previous is not None and previous.get('_awaiting_activity', False)
+                first_pane_report = herdr_pane and event == HERDR_EVENT and previous is None
+                if update['status']['state'] == 'idle' and (
+                    idle_resume or first_pane_report or (awaiting and event != 'SessionStart')
+                ):
+                    update['_awaiting_activity'] = True
+                elif awaiting and event == 'SessionEnd' and update['status']['state'] == 'done':
+                    update['status'] = {'state': 'clear'}
                 if t3_scan and (previous is None or previous.get('_t3_scan')):
                     update['_t3_scan'] = True
                 wait = report.get('_tool_wait')
@@ -465,7 +485,7 @@ class ProgramState:
             self._closed_sessions.pop(key, None)
             self._sessions[key] = update
         elif sender == 'local' and update.get('context', {}).get('event_name') == SESSION_CLOSED_EVENT:
-            if current is not None:
+            if current is not None and not current.get('_awaiting_activity'):
                 # A normal exit still forwards clear. Keep its title and link for the desktop menu.
                 status = {field: current['status'][field] for field in ('app', 'title')
                           if field in current['status']}
@@ -553,7 +573,7 @@ class ProgramState:
 
     @staticmethod
     def _session_identity(key):
-        return 'program:' + hashlib.sha256(json.dumps(list(key)).encode()).hexdigest()
+        return PROGRAM_ID_PREFIX + hashlib.sha256(json.dumps(list(key)).encode()).hexdigest()
 
     def statuses(
         self, *, inactive_before_ms: float | None = None, include_closed: bool = False,
@@ -590,7 +610,8 @@ class ProgramState:
                 cwd=context.get('cwd'), tool_name=context.get('tool_name'), message=status.get('msg'), origin=origin or sender,
                 seq=update['seq'], session_link='sidepulse://sessions?' + urllib.parse.urlencode(
                     {'publisher': self.forward_publisher(sender, publisher), 'scope': scope}, quote_via=urllib.parse.quote),
-                stale=context.get('event_name') == SESSION_CLOSED_EVENT, t3_link=t3_link))
+                stale=update.get('_awaiting_activity', False) or context.get('event_name') == SESSION_CLOSED_EVENT,
+                t3_link=t3_link))
         return tuple(result)
 
     def close(self):

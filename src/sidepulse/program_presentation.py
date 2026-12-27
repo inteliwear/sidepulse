@@ -23,7 +23,10 @@ class ProgramMonitor:
         has_active = any(status_counts_active(row) for row in rows)
         for row in rows:
             if row.mode != AgentMode.COMPLETED:
-                statuses.append(row)
+                if row.stale:
+                    stale.append(row)
+                else:
+                    statuses.append(row)
                 continue
             age = row.age_seconds(now)
             if not row.stale and not has_active and age <= COMPLETED_VISIBLE_SECONDS:

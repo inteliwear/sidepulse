@@ -6,10 +6,27 @@ from unittest.mock import patch
 import pytest
 
 from sidepulse.agent_terminal import (
-    AgentTerminal, claude_session_terminal, junie_session_terminal, live_agent_terminal,
+    AgentTerminal, claude_session_terminal, herdr_client_terminal, junie_session_terminal, live_agent_terminal,
 )
 from sidepulse.origin import ProcessInfo
 from sidepulse.settings import TERMINAL_APP_TERMINAL
+
+
+def test_herdr_client_uses_outer_tty_instead_of_the_pane_shell():
+    ancestry = (
+        ProcessInfo(10, 11, 'zsh', 'zsh'),
+        ProcessInfo(11, 12, 'herdr', '/usr/bin/herdr server'),
+        ProcessInfo(12, 13, 'herdr', 'herdr'),
+    )
+    client = AgentTerminal('/dev/ttys004', TERMINAL_APP_TERMINAL)
+    with (
+        patch('sidepulse.agent_terminal.process_ancestry', return_value=ancestry),
+        patch('sidepulse.agent_terminal.live_agent_terminal', side_effect=[None, client]) as lookup,
+    ):
+        assert herdr_client_terminal(10, 'host: project') == AgentTerminal(
+            client.tty, client.app, title='host: project',
+        )
+        assert [c.args[1] for c in lookup.call_args_list] == [11, 12]
 
 
 @pytest.mark.parametrize(

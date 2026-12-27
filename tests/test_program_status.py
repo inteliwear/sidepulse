@@ -37,6 +37,29 @@ def test_one_state_per_session_and_clear(store):
     assert not store.statuses()
 
 
+def test_only_resumed_idle_starts_wait_for_work(store):
+    monitor = ProgramMonitor(store)
+    for source in ('startup', 'resume'):
+        store.submit(hook_report('claude', {'hook_event_name': 'SessionStart', 'source': source,
+                                             'session_id': source, 'cwd': '/work/project'}))
+    snapshot = monitor.snapshot()
+    assert [row.session_id for row in snapshot.statuses] == ['startup']
+    assert [row.session_id for row in snapshot.stale_statuses] == ['resume']
+
+    store.submit(hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'resume'}))
+    snapshot = monitor.snapshot()
+    assert snapshot.aggregate.active_count == 1
+    assert snapshot.aggregate.representative.session_id == 'resume'
+    assert snapshot.aggregate.representative.cwd == '/work/project'
+    assert not snapshot.stale_statuses
+
+
+def test_unused_resume_does_not_reappear_as_done_on_exit(store):
+    store.submit(hook_report('claude', {'hook_event_name': 'SessionStart', 'source': 'resume', 'session_id': 'old'}))
+    store.submit(hook_report('claude', {'hook_event_name': 'SessionEnd', 'session_id': 'old'}))
+    assert not store.statuses(include_closed=True)
+
+
 def test_session_timeout_applies_to_quiet_hooks_and_finished_menu_history(store):
     working = hook_report('claude', {'hook_event_name': 'UserPromptSubmit', 'session_id': 'quiet'})
     done = hook_report('claude', {'hook_event_name': 'SessionEnd', 'session_id': 'finished'})

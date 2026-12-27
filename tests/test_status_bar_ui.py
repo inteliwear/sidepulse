@@ -741,6 +741,13 @@ class MenuBuildTests(StatusBarTestCase):
         menu = sb.build_menu(snapshot, sb.STATE_WORKING, self.controller)
         self.assert_menu_is_wired(menu)
 
+    def test_same_project_with_synthetic_ids_has_distinct_menu_rows(self):
+        rows = [replace(make_status(agent_id=key, display_name="same", cwd=None),
+                        session_id=f"program:{key * 64}") for key in ("a", "b")]
+        menu = sb.build_menu(make_snapshot(rows), sb.STATE_WORKING, self.controller)
+        titles = {item.title() for item in menu.itemArray() if isinstance(item.representedObject(), AgentStatus)}
+        self.assertEqual(titles, {"same (aaaaaaaa)", "same (bbbbbbbb)"})
+
     def test_t3_session_title_keeps_its_colon_without_a_project(self):
         status = make_status(
             provider="codex", display_name="Fix: welcome screen", cwd=None, origin="Codex in T3 Code",
@@ -1049,6 +1056,35 @@ class WindowBuildTests(StatusBarTestCase):
 
         resolve.assert_called_once()
         open_terminal.assert_called_once()
+
+    def test_primary_herdr_click_never_opens_a_desktop_thread_or_resumes_a_copy(self):
+        status = replace(
+            make_status(provider="codex", origin="Herdr"), event_name="HerdrStatus",
+            session_link="sidepulse://sessions?publisher=local&scope=herdr-" + "a" * 32 + "-" + "b" * 32,
+        )
+        sender = sb.build_session_menu_item(status, datetime.now(timezone.utc), self.controller)
+        self.assertEqual(sender.toolTip(), "Open this session in Herdr.")
+        settings = AgentMonitorSettings().with_provider_session_open_action("codex", sb.SESSION_OPEN_APP)
+        with (
+            patch.object(self.controller, "settings", settings),
+            patch.object(sb, "focus_herdr_pane", return_value=(123, "host: project", "herdr terminal attach term_1")) as pane,
+            patch.object(sb, "herdr_client_terminal") as client,
+            patch.object(sb, "focus_agent_terminal", return_value=True) as focus,
+            patch.object(sb, "open_terminal_command") as launch,
+            patch.object(sb, "open_url") as browser,
+        ):
+            self.controller.openSessionPrimary_(sender)
+            pane.assert_called_once_with(status, sb.live_pane_identity(status))
+            client.assert_called_once_with(123, "host: project")
+            focus.assert_called_once_with(client.return_value, provider="herdr")
+            launch.assert_not_called()
+            client.return_value = None
+            self.controller.openSessionPrimary_(sender)
+            self.assertEqual(launch.call_args.args, ("herdr terminal attach term_1",))
+            pane.side_effect = ValueError("pane closed")
+            self.controller.openSessionPrimary_(sender)
+            self.assertEqual(launch.call_count, 1)
+            browser.assert_not_called()
 
     def test_open_running_junie_session_uses_its_terminal_tab(self):
         status = make_status(provider="junie")

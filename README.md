@@ -584,6 +584,15 @@ from their Herdr panes. Herdr, SidePulse agent hooks, and `sidepulse wrap`
 share one SidePulse session per pane. Direct agent hooks take precedence when
 both report the same agent.
 
+SidePulse keeps resumed idle sessions and panes first reported as idle out of
+the menu until they show activity. This includes local and remote Herdr panes.
+Use `sidepulse status --all` to see them while they're inactive.
+
+Clicking a live local Herdr session selects its pane. If SidePulse can't bring
+the existing terminal forward, it attaches to the same pane in your preferred
+terminal. The Codex CLI startup update prompt stays out of Ask. Questions
+and approval requests still appear.
+
 SidePulse also reads agent status from enabled saved machines in Herdr's
 sidebar. The SidePulse menu shows these sessions under **Remote Herdr**, with
 their machine name. If a machine becomes

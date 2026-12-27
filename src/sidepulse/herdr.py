@@ -4,15 +4,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
 import time
+from collections.abc import Callable
+from pathlib import Path
 
+from .models import AgentStatus
 from .program_adapter import clean_text
 from .program_status import (
-    CONTEXT_LIMITS, HERDR_EVENT, SEGMENT, SESSION_CLOSED_EVENT, StatusError, session_link_identity, text,
+    CONTEXT_LIMITS, HERDR_EVENT, HERDR_SCOPE, SEGMENT, SESSION_CLOSED_EVENT, StatusError,
+    session_link_identity, text,
 )
 from .program_transport import daemon_command, submit_status
 from .providers import ProviderConfig
@@ -62,7 +66,83 @@ def current_pane_scope() -> str | None:
     return terminal_scope(server_prefix(endpoint), terminal_id)
 
 
-def _agent_report(scope: str, agent: dict) -> dict:
+def _native_id(agent: dict) -> str | None:
+    native = agent.get('agent_session')
+    if isinstance(native, dict) and native.get('kind') == 'id':
+        return native.get('value')
+    return None
+
+
+def live_pane_identity(status: AgentStatus) -> tuple[str, str] | None:
+    if status.is_remote_herdr or status.event_name in {'SessionEnd', SESSION_CLOSED_EVENT}:
+        return None
+    identity = session_link_identity({'session_link': status.session_link})
+    return identity if identity and HERDR_SCOPE.fullmatch(identity[1]) else None
+
+
+def focus_pane(status: AgentStatus, identity: tuple[str, str]) -> tuple[int | None, str, str]:
+    """Resolve the server and stable terminal again at click time. Pane IDs can move."""
+    publisher, scope = identity
+    executable = executable_path()
+    view = daemon_command({'type': 'get_state'})
+    if not executable or view['publisher'] != publisher:
+        raise StatusError('This session is not available in local Herdr.')
+    rows = view['snapshot']['statuses'] + view['snapshot']['stale_statuses']
+    if not any(session_link_identity(row) == identity and row.get('session_id') == status.session_id
+               and row.get('event_name') not in {'SessionEnd', SESSION_CLOSED_EVENT} for row in rows):
+        raise StatusError('That Herdr session has ended or changed.')
+    sessions = json.loads(_cli(executable, 'session', 'list', '--json', timeout=1))['sessions']
+    for session in sessions:
+        endpoint = session['socket_path']
+        prefix = server_prefix(endpoint)
+        if not session.get('running') or not scope.startswith(prefix):
+            continue
+        snapshot = _request(endpoint, 'session.snapshot', .5)['snapshot']
+        for agent in snapshot['agents']:
+            terminal_id = agent['terminal_id']
+            if terminal_scope(prefix, terminal_id) != scope:
+                continue
+            native_id = _native_id(agent)
+            # Some agents expose their native ID only to the direct hook.
+            if agent.get('agent') != status.provider or (native_id and native_id != status.session_id):
+                raise StatusError('That Herdr pane is no longer running the selected session.')
+            pane_id = agent['pane_id']
+            pane = _request(endpoint, 'pane.focus', .5, pane_id=pane_id)['pane']
+            if pane['terminal_id'] != terminal_id or pane.get('agent') != status.provider or _native_id(pane) != native_id:
+                raise StatusError('The Herdr session changed while opening it.')
+            # The outer client may be detached. A direct attach still targets
+            # this exact terminal, without launching a second agent.
+            args = [executable]
+            if not session.get('default'):
+                args.extend(['--session', session['name']])
+            command = shlex.join([*args, 'terminal', 'attach', terminal_id])
+            label = next((w.get('label') for w in snapshot['workspaces']
+                          if w['workspace_id'] == pane['workspace_id']), None)
+            title = f'{socket.gethostname()}: {label}' if label else ''
+            try:
+                pid = _request(endpoint, 'pane.process_info', .5, pane_id=pane_id)['process_info']['shell_pid']
+            except (KeyError, OSError, TypeError, ValueError):
+                pid = None
+            return pid, title, command
+    raise StatusError('That Herdr pane is no longer available.')
+
+
+def _codex_update_prompt(agent: dict, explain: Callable[[str], dict]) -> bool:
+    """Herdr classifies the CLI upgrade picker as blocked before Codex resumes."""
+    pane_id = agent.get('pane_id')
+    if (agent['agent'] != 'codex' or agent['agent_status'] != 'blocked'
+            or not isinstance(pane_id, str) or not pane_id):
+        return False
+    try:
+        info = explain(pane_id)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        # Without a positive match, keep real questions and approvals visible.
+        return False
+    rule = info.get('matched_rule') if isinstance(info, dict) else None
+    return isinstance(rule, dict) and rule.get('id') == 'startup_update'
+
+
+def _agent_report(scope: str, agent: dict, *, explain: Callable[[str], dict]) -> dict:
     provider = clean_text(agent['agent'], CONTEXT_LIMITS['provider'])
     status = {'state': STATES[agent['agent_status']]}
     app = 'claude-code' if provider == 'claude' else provider
@@ -73,15 +153,17 @@ def _agent_report(scope: str, agent: dict) -> dict:
     if isinstance(title, str) and title:
         status['title'] = clean_text(title, 192)
         context.update(title=clean_text(title, CONTEXT_LIMITS['title']), title_source='session')
-    native = agent.get('agent_session')
-    native_id = native.get('value') if isinstance(native, dict) and native.get('kind') == 'id' else None
-    for field, value in (('session_id', native_id), ('cwd', agent.get('foreground_cwd') or agent.get('cwd'))):
+    for field, value in (('session_id', _native_id(agent)), ('cwd', agent.get('foreground_cwd') or agent.get('cwd'))):
         if isinstance(value, str) and value:
             try:
                 context[field] = text(value, CONTEXT_LIMITS[field], field)
             except StatusError:
                 pass
-    return {'v': 1, 'type': 'program_status', 'scope': scope, 'status': status, 'context': context}
+    report = {'v': 1, 'type': 'program_status', 'scope': scope, 'status': status, 'context': context}
+    if _codex_update_prompt(agent, explain):
+        status['state'] = 'idle'
+        report['_idle_resume'] = True
+    return report
 
 
 def _reconcile(endpoint: str) -> None:
@@ -114,9 +196,13 @@ def _reconcile(endpoint: str) -> None:
         submit_status({'v': 1, 'type': 'program_status', 'scope': scope,
                        'seq': row['seq'] + 1, 'status': {'state': 'clear'},
                        'context': {'event_name': SESSION_CLOSED_EVENT}})
+
+    def explain(pane_id: str) -> dict:
+        return _request(endpoint, 'agent.explain', .3, target=pane_id)['explain']
+
     for scope, agent in agents.items():
         if agent.get('agent_status') in STATES:
-            submit_status(_agent_report(scope, agent))
+            submit_status(_agent_report(scope, agent, explain=explain))
 
 
 def sync() -> None:

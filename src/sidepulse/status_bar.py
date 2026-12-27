@@ -117,6 +117,8 @@ from .herdr import (
     configure_plugin as configure_herdr_plugin,
     detect_config as detect_herdr_config,
     executable_path as herdr_executable_path,
+    focus_pane as focus_herdr_pane,
+    live_pane_identity,
 )
 from .install import (
     configure_chatgpt_cloud_monitoring,
@@ -156,7 +158,7 @@ from .lid_sleep import (
     sleep_helper_installed,
 )
 from .antigravity_opener import run_antigravity_helper
-from .agent_terminal import AgentTerminal, claude_session_terminal, junie_session_terminal
+from .agent_terminal import AgentTerminal, claude_session_terminal, herdr_client_terminal, junie_session_terminal
 from .junie_index import junie_session_info
 from .models import AgentMode, AgentStatus, MODE_LABELS, REMOTE_HERDR_ORIGIN, provider_label
 from .providers import (
@@ -270,7 +272,7 @@ from .settings import (
     save_settings,
     with_imported_agent_animation_profile,
 )
-from .program_status import RECENT_SESSION_LIMIT, SESSION_CLOSED_EVENT
+from .program_status import PROGRAM_ID_PREFIX, RECENT_SESSION_LIMIT, SESSION_CLOSED_EVENT
 from .status_bar_launch import install_launch_agent, launch_agent_installed
 from .status_icon import NativeStatusIconRenderer
 
@@ -2412,7 +2414,21 @@ class StatusBarController(NSObject):
         self.refresh_(None)
 
     def open_session(self, status: AgentStatus | object, action: str | None, *, remember: bool) -> None:
-        if not isinstance(status, AgentStatus):
+        if not isinstance(status, AgentStatus) or status.is_remote_herdr:
+            return
+        if action is None and (identity := live_pane_identity(status)):
+            try:
+                pid, title, attach = focus_herdr_pane(status, identity)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                self.set_settings_message(f"Could not open Herdr session. {exc}")
+                return
+            terminal = herdr_client_terminal(pid, title)
+            if terminal is None or not focus_agent_terminal(terminal, provider="herdr"):
+                open_terminal_command(
+                    attach,
+                    terminal_app=self.settings.session_terminal_app,
+                    custom_terminal_path=self.settings.custom_terminal_path,
+                )
             return
         provider = status.provider.lower()
         open_origin = session_open_origin(status)
@@ -5818,7 +5834,7 @@ def build_session_menu_item(
     if status.mode == AgentMode.WAITING_FOR_INPUT and status.message:
         title, _ = session_title_parts(status)
         item.setToolTip_(f"{title}\n{status.message}")
-    elif status.is_remote_herdr:
+    elif status.is_remote_herdr or live_pane_identity(status):
         item.setToolTip_("Open this session in Herdr.")
     image = session_row_icon_for_status(status)
     if image is not None:
@@ -5831,7 +5847,8 @@ def native_session_menu_title(status: AgentStatus, *, disambiguate: bool = False
     if status.mode == AgentMode.WAITING_FOR_INPUT and status.message:
         title = truncate_text(" ".join(status.message.split()), 120)
     if disambiguate and status.session_id:
-        title = f"{title} ({status.session_id[:8]})"
+        short_id = status.session_id.removeprefix(PROGRAM_ID_PREFIX)[:8]
+        title = f"{title} ({short_id})"
     parts = [title]
     if status.is_remote_herdr:
         parts.insert(0, status.origin.removeprefix(REMOTE_HERDR_ORIGIN))
@@ -6644,6 +6661,11 @@ def focus_agent_terminal(
         if app is None or not sb_bool(app, "isRunning"):
             return False
         if sb_text(app, "version").split(".")[:2] == ["1", "3"]:
+            if provider == "herdr":
+                return bool(terminal.title) and focus_matching_ghostty_terminal(
+                    app, (), include_working_directory=False, require_unique=True,
+                    match_terminal=lambda pane: sb_text(pane, "name") == terminal.title,
+                )
             if provider == "claude":
                 return focus_matching_ghostty_terminal(
                     app, (), include_working_directory=False, require_unique=True,

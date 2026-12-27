@@ -101,6 +101,19 @@ def claude_session_terminal(session_id: str | None) -> AgentTerminal | None:
     return None
 
 
+def herdr_client_terminal(shell_pid: int | None, title: str) -> AgentTerminal | None:
+    """The pane shell's own tty is internal to Herdr. Find its attached outer client."""
+    if type(shell_pid) is not int or shell_pid <= 1:
+        return None
+    for process in process_ancestry(shell_pid)[1:]:
+        if Path(process.command.partition(' ')[0]).name != 'herdr':
+            continue
+        terminal = live_agent_terminal('herdr', process.pid, datetime.now().astimezone())
+        if terminal is not None:
+            return replace(terminal, title=title)
+    return None
+
+
 def live_agent_terminal(provider: str, pid: int, logged_at: datetime) -> AgentTerminal | None:
     ancestry = process_ancestry(pid)
     if not ancestry:
