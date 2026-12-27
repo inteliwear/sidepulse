@@ -27,13 +27,22 @@ def default_latest_state_path() -> Path:
 
 def request_settings_window(*, socket_path: Path | None = None) -> bool:
     """Ask a running UI to open settings, requiring an acknowledgement."""
+    return _request_ui("open-settings", socket_path)
+
+
+def request_status_menu(*, socket_path: Path | None = None) -> bool:
+    """Ask a running UI to open its menu-bar menu, requiring an acknowledgement."""
+    return _request_ui("open-menu", socket_path)
+
+
+def _request_ui(command: str, socket_path: Path | None) -> bool:
     targets = (socket_path,) if socket_path is not None else candidate_event_socket_paths()
     for target in targets:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(0.5)
             try:
                 client.connect(str(target.expanduser()))
-                client.sendall(b'{"command":"open-settings"}')
+                client.sendall(json.dumps({"command": command}).encode())
                 client.shutdown(socket.SHUT_WR)
                 if client.recv(2) == b"ok":
                     return True
@@ -48,8 +57,10 @@ class UICommandServer:
         *,
         socket_path: Path | None = None,
         on_open_settings: Callable[[], None] | None = None,
+        on_open_menu: Callable[[], None] | None = None,
     ) -> None:
         self.on_open_settings = on_open_settings
+        self.on_open_menu = on_open_menu
         self.socket_path = (socket_path or default_event_socket_path()).expanduser()
         self.socket: socket.socket | None = None
         self.thread: threading.Thread | None = None
@@ -125,11 +136,13 @@ class UICommandServer:
 
         if not isinstance(message, dict):
             return
-        if message.get("command") == "open-settings":
-            if self.on_open_settings is not None:
-                self.on_open_settings()
-                try:
-                    connection.sendall(b"ok")
-                except OSError:
-                    pass
-            return
+        handler = {
+            "open-settings": self.on_open_settings,
+            "open-menu": self.on_open_menu,
+        }.get(message.get("command"))
+        if handler is not None:
+            handler()
+            try:
+                connection.sendall(b"ok")
+            except OSError:
+                pass

@@ -82,6 +82,93 @@ class SettingsAccessTests(unittest.TestCase):
                     server.stop()
                     server.thread.join(timeout=2)
 
+    @unittest.skipIf(os.name == 'nt', 'macOS/POSIX desktop launcher or UI socket')
+    def test_menu_request_reaches_only_its_own_handler(self):
+        from sidepulse.ipc import request_status_menu
+
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+            path = Path(directory) / "events.sock"
+            open_settings, open_menu = Mock(), Mock()
+            server = UICommandServer(socket_path=path, on_open_settings=open_settings, on_open_menu=open_menu)
+            try:
+                server.start()
+                self.assertTrue(request_status_menu(socket_path=path))
+                open_menu.assert_called_once_with()
+                open_settings.assert_not_called()
+            finally:
+                server.stop()
+                server.thread.join(timeout=2)
+            # A UI from before the menu request existed does not acknowledge it.
+            server = UICommandServer(socket_path=path, on_open_settings=open_settings)
+            try:
+                server.start()
+                self.assertFalse(request_status_menu(socket_path=path))
+            finally:
+                server.stop()
+                server.thread.join(timeout=2)
+
+    def test_launcher_app_is_a_small_script_for_this_install_and_spares_other_apps(self):
+        import plistlib
+        from sidepulse.status_bar_launch import install_launcher_app, uninstall_launcher_app
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / "SidePulse.app"
+            self.assertTrue(install_launcher_app(app, python_executable="/opt/side pulse/python"))
+            self.assertFalse(install_launcher_app(app, python_executable="/opt/side pulse/python"))
+            script = app / "Contents/MacOS/SidePulse"
+            self.assertEqual(script.read_text(), "#!/bin/sh\nexec '/opt/side pulse/python' -m sidepulse menu\n")
+            self.assertTrue(os.access(script, os.X_OK))
+            info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            self.assertTrue(info["LSUIElement"])
+            self.assertTrue((app / "Contents/Resources" / info["CFBundleIconFile"]).is_file())
+            self.assertLess(sum(f.stat().st_size for f in app.rglob("*") if f.is_file()), 300_000)
+
+            other = Path(directory) / "Other.app"
+            (other / "Contents").mkdir(parents=True)
+            (other / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.sidepulse.cli"}))
+            self.assertFalse(install_launcher_app(other))
+            self.assertFalse(uninstall_launcher_app(other))
+            self.assertTrue(other.exists())
+            self.assertTrue(uninstall_launcher_app(app))
+            self.assertFalse(app.exists())
+
+    @patch("sidepulse.cli.sys.platform", "darwin")
+    def test_menu_command_reuses_or_starts_the_app(self):
+        with (
+            patch("sidepulse.service_launch.ensure_service_running") as service,
+            patch("sidepulse.ipc.request_status_menu", side_effect=[True, False, True]),
+            patch("sidepulse.status_bar_launch.install_launch_agent") as install,
+            patch("sidepulse.cli.time.sleep"),
+        ):
+            self.assertEqual(sidepulse_main(["menu"]), 0)
+            install.assert_not_called()
+            self.assertEqual(sidepulse_main(["menu"]), 0)
+            install.assert_called_once_with(start=True)
+            self.assertEqual(service.call_count, 2)
+
+    def test_stopped_service_is_started_and_a_running_one_is_left_alone(self):
+        from sidepulse import service_launch
+        from sidepulse.program_status import StatusError
+        from sidepulse.service_launch import ServiceInstallResult
+
+        down = StatusError("unavailable")
+        down.__cause__ = ConnectionRefusedError()
+        with (
+            patch("sidepulse.program_transport.daemon_command", side_effect=[{}, down, {}, down, {}]),
+            patch.object(service_launch, "restart_service",
+                         side_effect=[ServiceInstallResult(Path(), False, True),
+                                      ServiceInstallResult(Path(), False, False)]) as restart,
+            patch.object(service_launch, "install_service") as install,
+        ):
+            service_launch.ensure_service_running()
+            restart.assert_not_called()
+            service_launch.ensure_service_running()
+            restart.assert_called_once_with()
+            install.assert_not_called()
+            # Never installed: register it, as `sidepulse service start` does.
+            service_launch.ensure_service_running()
+            install.assert_called_once_with(start=True)
+
     @patch("sidepulse.cli.sys.platform", "darwin")
     def test_settings_command_reuses_running_app(self):
         with (

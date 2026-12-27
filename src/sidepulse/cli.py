@@ -266,6 +266,11 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
         help="Open SidePulse settings, even when the menu bar icon is hidden.",
     )
     settings.set_defaults(func=cmd_sidepulse_settings)
+    menu = subparsers.add_parser(
+        "menu",
+        help="Open the SidePulse menu-bar menu, starting the app if needed.",
+    )
+    menu.set_defaults(func=cmd_sidepulse_menu)
     add_sidepulse_sdejectguard_parser(subparsers)
     # Hook entry point shared by installed scripts and frozen executables.
     add_hook_log_parser(subparsers)
@@ -1191,21 +1196,38 @@ def cmd_sidepulse_update(args: argparse.Namespace) -> int:
 
 
 def cmd_sidepulse_settings(_args: argparse.Namespace) -> int:
+    from . import ipc
+
+    return request_running_ui(lambda: ipc.request_settings_window(), "settings")
+
+
+def cmd_sidepulse_menu(_args: argparse.Namespace) -> int:
+    """What opening the app does: start whatever is stopped, then show the menu."""
+    from . import ipc
+
+    if sys.platform == "darwin":
+        from .service_launch import ensure_service_running
+
+        ensure_service_running()
+    return request_running_ui(lambda: ipc.request_status_menu(), "menu")
+
+
+def request_running_ui(request, name: str) -> int:
+    """Ask the menu-bar app for a window or menu, starting the app if it is stopped."""
     if sys.platform != "darwin":
-        print("SidePulse settings requires macOS.", file=sys.stderr)
+        print(f"SidePulse {name} requires macOS.", file=sys.stderr)
         return 1
-    from .ipc import request_settings_window
     from .status_bar_launch import install_launch_agent
 
-    if request_settings_window():
+    if request():
         return 0
     install_launch_agent(start=True)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        if request_settings_window():
+        if request():
             return 0
         time.sleep(0.1)
-    print("Could not open SidePulse settings. Check the status-bar logs.", file=sys.stderr)
+    print(f"Could not open SidePulse {name}. Check the status-bar logs.", file=sys.stderr)
     return 1
 
 

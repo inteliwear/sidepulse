@@ -834,6 +834,16 @@ python3 -m pip install --user --break-system-packages -e .
 ln -sf "$(python3 -m site --user-base)/bin/sidepulse" ~/.local/bin/sidepulse
 ```
 
+### macOS app icon
+
+Setup and updates place a small `SidePulse.app` in `~/Applications` whenever the
+status-bar indicator is installed. Opening it from Spotlight, Finder or the Dock
+starts the background service and the status-bar indicator if they are stopped,
+then opens the menu-bar menu (or Settings when the menu-bar icon is hidden). It
+contains only an icon and a script that runs `sidepulse menu`; another app
+already at that path is left untouched. Uninstalling the status-bar indicator
+removes it.
+
 ### macOS installer
 
 A signed and notarized PKG release can be built with

@@ -904,6 +904,23 @@ class WindowBuildTests(StatusBarTestCase):
                 f"control targets {target} which does not implement {selector}",
             )
 
+    def test_reopening_the_app_opens_the_menu_or_settings_when_the_icon_is_hidden(self):
+        clicks = []
+        button = SimpleNamespace(performClick_=clicks.append)
+        visible = [True]
+        self.controller.status_item = SimpleNamespace(isVisible=lambda: visible[0], button=lambda: button)
+        with (
+            patch.object(sb.StatusBarController, "show_settings_window") as settings,
+            patch.object(sb.StatusBarController, "refresh_"),
+        ):
+            self.assertTrue(self.controller.applicationShouldHandleReopen_hasVisibleWindows_(None, False))
+            self.assertEqual(clicks, [None])
+            settings.assert_not_called()
+            visible[0] = False
+            self.controller.show_status_menu()
+            self.assertEqual(clicks, [None])
+            settings.assert_called_once_with()
+
     def test_settings_window_builds(self):
         window = sb.build_settings_window(self.controller)
         self.assertIsNotNone(window)

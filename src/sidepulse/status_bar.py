@@ -535,6 +535,7 @@ class StatusBarController(NSObject):
         self.antigravity_open_queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-opener")
         self.app_build = BuildInfo.current()
         self.open_settings_on_launch = False
+        self.open_menu_on_launch = False
         self.monitor = self.build_monitor()
         self.event_server = None
         self.daemon_recovery_thread = None
@@ -624,10 +625,27 @@ class StatusBarController(NSObject):
 
         if self.open_settings_on_launch:
             self.show_settings_window()
+        elif self.open_menu_on_launch and self.setup_window is None:
+            # Let the status item reach the menu bar before opening its menu.
+            self.performSelector_withObject_afterDelay_("openStatusMenu:", None, 0.3)
 
     def applicationShouldHandleReopen_hasVisibleWindows_(self, _application, _visible):
-        self.show_settings_window()
+        # Launching the app again from Spotlight, Finder or the Dock.
+        self.show_status_menu()
         return True
+
+    @objc.IBAction
+    def openStatusMenu_(self, _sender):
+        self.show_status_menu()
+
+    def show_status_menu(self) -> None:
+        item = self.status_item
+        if item is None or not item.isVisible():
+            # A hidden menu-bar icon has no menu to open.
+            self.show_settings_window()
+            return
+        self.refresh_(None)  # Show current sessions, not a menu from before the service started.
+        item.button().performClick_(None)
 
     @objc.IBAction
     def refresh_(self, _sender):
@@ -1448,7 +1466,9 @@ class StatusBarController(NSObject):
 
     def start_event_server(self) -> None:
         self.stop_event_server()
-        self.event_server = UICommandServer(on_open_settings=self.schedule_open_settings)
+        self.event_server = UICommandServer(
+            on_open_settings=self.schedule_open_settings, on_open_menu=self.schedule_open_menu,
+        )
         try:
             socket_path = self.event_server.start()
             log_status_bar(f"event_server listening={socket_path}")
@@ -1464,6 +1484,11 @@ class StatusBarController(NSObject):
     def schedule_open_settings(self) -> None:
         self.performSelectorOnMainThread_withObject_waitUntilDone_(
             "openSettings:", None, False,
+        )
+
+    def schedule_open_menu(self) -> None:
+        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+            "openStatusMenu:", None, False,
         )
 
     def schedule_event_refresh(self) -> None:
@@ -7114,21 +7139,22 @@ def applescript_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def run_status_bar(*, show_settings: bool = False) -> None:
+def run_status_bar(*, show_settings: bool = False, show_menu: bool = False) -> None:
     app = NSApplication.sharedApplication()
     controller = StatusBarController.alloc().init()
     controller.open_settings_on_launch = show_settings
+    controller.open_menu_on_launch = show_menu
     app.setDelegate_(controller)
     app.run()
 
 
-def main(*, show_settings: bool = False) -> int:
-    if show_settings:
-        from .ipc import request_settings_window
+def main(*, show_settings: bool = False, show_menu: bool = False) -> int:
+    if show_settings or show_menu:
+        from .ipc import request_settings_window, request_status_menu
 
-        if request_settings_window():
+        if (request_settings_window if show_settings else request_status_menu)():
             return 0
-    run_status_bar(show_settings=show_settings)
+    run_status_bar(show_settings=show_settings, show_menu=show_menu)
     return 0
 
 

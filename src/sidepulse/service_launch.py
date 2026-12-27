@@ -6,6 +6,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -197,6 +198,29 @@ def restart_service() -> ServiceInstallResult:
                                 check=False, capture_output=True, text=True)
         return ServiceInstallResult(path, False, result.returncode == 0, result.stderr.strip())
     return ServiceInstallResult(Path(), False, False, 'unsupported platform')
+
+
+def daemon_answers() -> bool:
+    from .program_status import StatusError
+    from .program_transport import daemon_command
+
+    try:
+        daemon_command({'type': 'get_state'})
+    except StatusError as exc:
+        return not isinstance(exc.__cause__, OSError)
+    return True
+
+
+def ensure_service_running(*, wait_seconds: float = 8.0) -> None:
+    """Start the background service if its daemon does not answer, and wait for it."""
+    if daemon_answers():
+        return
+    # A packaged app must not register itself over an existing installation.
+    if not restart_service().started and not getattr(sys, 'frozen', False):
+        install_service(start=True)
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline and not daemon_answers():
+        time.sleep(0.1)
 
 
 def stop_service() -> bool:
