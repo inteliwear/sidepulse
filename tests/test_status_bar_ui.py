@@ -928,6 +928,46 @@ class WindowBuildTests(StatusBarTestCase):
         )
         self.assert_controls_are_wired(window)
 
+    def test_claude_cloud_row_offers_setup_and_copies_the_prompt(self):
+        window = sb.build_settings_window(self.controller)
+        # walk_views visits nested views more than once.
+        buttons = list({id(view): view for view in walk_views(window.contentView())
+                        if isinstance(view, sb.NSButton) and str(view.action()) == "setUpClaudeCloud:"}.values())
+        self.assertEqual([str(button.title()) for button in buttons], ["Set Up…"])
+        # It sits in the same column as every Install button.
+        install = next(view for view in walk_views(window.contentView())
+                       if isinstance(view, sb.NSButton) and str(view.action()) == "installClaudeHooks:")
+        self.assertEqual(buttons[0].frame().origin.x, install.frame().origin.x)
+        self.assertEqual(buttons[0].frame().size.width, install.frame().size.width)
+
+        with (patch.object(sb, "claude_cloud_setup_prompt", return_value="the prompt"),
+              patch.object(sb, "show_claude_cloud_setup", return_value=True) as shown,
+              patch.object(sb, "NSPasteboard") as pasteboard):
+            self.controller.setUpClaudeCloud_(None)
+        shown.assert_called_once_with("the prompt")
+        pasteboard.generalPasteboard().setString_forType_.assert_called_once_with(
+            "the prompt", sb.NSPasteboardTypeString)
+
+        with (patch.object(sb, "claude_cloud_setup_prompt", return_value="the prompt"),
+              patch.object(sb, "show_claude_cloud_setup", return_value=False),
+              patch.object(sb, "NSPasteboard") as pasteboard):
+            self.controller.setUpClaudeCloud_(None)
+        pasteboard.generalPasteboard.assert_not_called()
+
+    def test_claude_cloud_dialog_shows_the_prompt_and_offers_to_copy_it(self):
+        alert = sb.claude_cloud_setup_alert("the prompt")
+        self.assertEqual([str(button.title()) for button in alert.buttons()], ["Copy Prompt", "Close"])
+        self.assertEqual(str(alert.accessoryView().documentView().string()), "the prompt")
+        self.assertFalse(alert.accessoryView().documentView().isEditable())
+
+    def test_claude_cloud_prompt_uses_this_macs_link_code(self):
+        from sidepulse.relay import RelayConfig
+        config = RelayConfig(server="https://bridge.sidepulse.io", receiver_channel="a" * 22)
+        with patch("sidepulse.relay.ensure_receiver_config", return_value=config):
+            prompt = sb.claude_cloud_setup_prompt()
+        self.assertIn(f"bash -s -- {'a' * 22}\n", prompt)
+        self.assertIn("bridge.sidepulse.io", prompt)
+
     def test_t3_monitoring_status_uses_the_service_on_all_setup_surfaces(self):
         sb.build_settings_window(self.controller)
         sb.build_setup_window(self.controller)

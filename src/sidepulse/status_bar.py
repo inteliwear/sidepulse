@@ -411,7 +411,7 @@ SIDEPULSE_NOTCH_FEATURE_ENABLED = True
 STATUS_BAR_MAX_LINES_PER_SOURCE = 500
 SETTINGS_WINDOW_WIDTH = 680
 SETTINGS_WINDOW_HEIGHT = 560
-SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 106
+SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 152
 SETTINGS_ANIMATIONS_WINDOW_WIDTH = 720
 SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 500
 SETTINGS_TAB_Y = 44
@@ -994,6 +994,23 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def uninstallClaudeHooks_(self, _sender):
         self.update_hooks("claude", install=False)
+
+    @objc.IBAction
+    def setUpClaudeCloud_(self, _sender):
+        try:
+            prompt = claude_cloud_setup_prompt()
+        except Exception as exc:
+            log_status_bar(f"Claude cloud setup error: {type(exc).__name__}")
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_("Could not prepare Claude cloud setup")
+            alert.setInformativeText_("SidePulse could not read or create this Mac's link code.")
+            alert.addButtonWithTitle_("OK")
+            alert.runModal()
+            return
+        if show_claude_cloud_setup(prompt):
+            clipboard = NSPasteboard.generalPasteboard()
+            clipboard.clearContents()
+            clipboard.setString_forType_(prompt, NSPasteboardTypeString)
 
     @objc.IBAction
     def installGrokHooks_(self, _sender):
@@ -3619,6 +3636,50 @@ def confirm_antigravity_access() -> bool:
     return alert.runModal() == NSAlertFirstButtonReturn
 
 
+CLAUDE_CLOUD_SETUP_STEPS = (
+    "Claude Code sessions that run in the cloud don’t use the hooks installed on this Mac. "
+    "To see them in SidePulse:\n\n"
+    "1. Click Copy Prompt, paste it into Claude, and send it. Claude adds one line to your "
+    "cloud environment’s setup script and allows the SidePulse bridge host.\n"
+    "2. If Claude can’t change the environment, add the line and the host yourself in the "
+    "cloud environment’s settings.\n"
+    "3. Start a new cloud session.\n\n"
+    "The prompt contains this Mac’s link code. Treat it like a password."
+)
+
+
+def claude_cloud_setup_prompt() -> str:
+    from .relay import claude_cloud_prompt, ensure_receiver_config, relay_link_command
+
+    # Creating the code also turns on this Mac's receiver, as `sidepulse link` does.
+    return claude_cloud_prompt(relay_link_command(ensure_receiver_config()))
+
+
+def show_claude_cloud_setup(prompt: str) -> bool:
+    """Show the steps and the prompt; True when the user chose to copy it."""
+    return claude_cloud_setup_alert(prompt).runModal() == NSAlertFirstButtonReturn
+
+
+def claude_cloud_setup_alert(prompt: str):
+    alert = NSAlert.alloc().init()
+    alert.setMessageText_("Set up Claude Code cloud sessions")
+    alert.setInformativeText_(CLAUDE_CLOUD_SETUP_STEPS)
+    scroll = NSScrollView.alloc().initWithFrame_(((0, 0), (460, 130)))
+    scroll.setHasVerticalScroller_(True)
+    scroll.setHasHorizontalScroller_(False)
+    text_view = NSTextView.alloc().initWithFrame_(((0, 0), (460, 130)))
+    text_view.setString_(prompt)
+    text_view.setEditable_(False)
+    text_view.setSelectable_(True)
+    text_view.setFont_(NSFont.monospacedSystemFontOfSize_weight_(11.0, 0.0))
+    scroll.setDocumentView_(text_view)
+    alert.setAccessoryView_(scroll)
+    alert.addButtonWithTitle_("Copy Prompt")
+    close = alert.addButtonWithTitle_("Close")
+    close.setKeyEquivalent_("\x1b")
+    return alert
+
+
 def confirm_linked_phone_removal(name: str) -> bool:
     alert = NSAlert.alloc().init()
     alert.setMessageText_(f"Remove {name}?")
@@ -4390,150 +4451,138 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
 
     agent_animations_tab = animations_tab
 
+    # The Agents tab sits on one grid: a label column, a value column and two
+    # equal action columns that end as far from the right edge as the labels
+    # start from the left. Rows step down from the top by fixed amounts.
     section_x = 24
     label_x = 32
     value_x = 130
-    primary_action_x = 400
-    secondary_action_x = 500
-    value_width = primary_action_x - value_x - 5
+    gutter = 8
+    action_width = 100
+    secondary_action_x = tab_width - label_x - action_width
+    primary_action_x = secondary_action_x - gutter - action_width
+    label_width = value_x - label_x - gutter
+    value_width = primary_action_x - value_x - gutter
+    actions_width = 2 * action_width + gutter
+    # Rounded buttons draw inside their frame. Text and pop-ups in the action
+    # columns are inset to line up with the visible button edges.
+    button_inset = 5
+    popup_inset = 4
+    row_pitch = 26
+    popup_pitch = 28
+    heading_to_row = 32
+    row_to_separator = 14
+    separator_to_heading = 36
 
-    add_label(agents_tab, "Agent Integrations", section_x, 530, 240, 24)
+    y = tab_height - 34 - 38
+    add_label(agents_tab, "Agent Integrations", section_x, y, 240, 24)
+    y -= heading_to_row
 
     def add_hook_row(
         title: str,
-        y: int,
         install_selector: str,
-        uninstall_selector: str,
+        uninstall_selector: str | None,
         *,
         install_title: str = "Install",
         uninstall_title: str = "Uninstall",
+        status_text: str = "",
     ):
-        add_label(agents_tab, title, label_x, y, 80, 22)
-        status = add_label(agents_tab, "", value_x, y, value_width, 22)
+        nonlocal y
+        add_label(agents_tab, title, label_x, y, label_width, 22)
+        status = add_label(agents_tab, status_text, value_x, y, value_width, 22)
         add_button(
-            agents_tab,
-            install_title,
-            primary_action_x,
-            y - 4,
-            90,
-            28,
-            target,
-            install_selector,
+            agents_tab, install_title, primary_action_x, y - 4, action_width, 28,
+            target, install_selector,
         )
-        add_button(
-            agents_tab,
-            uninstall_title,
-            secondary_action_x,
-            y - 4,
-            100,
-            28,
-            target,
-            uninstall_selector,
-        )
+        if uninstall_selector is not None:
+            add_button(
+                agents_tab, uninstall_title, secondary_action_x, y - 4, action_width, 28,
+                target, uninstall_selector,
+            )
+        y -= row_pitch
         return status
 
-    codex_status = add_hook_row(
-        "Codex", 496, "installCodexHooks:", "uninstallCodexHooks:"
+    codex_status = add_hook_row("Codex", "installCodexHooks:", "uninstallCodexHooks:")
+    claude_status = add_hook_row("Claude", "installClaudeHooks:", "uninstallClaudeHooks:")
+    # Cloud sessions can't use this Mac's hooks; the button explains the setup.
+    add_hook_row(
+        "Claude Cloud", "setUpClaudeCloud:", None,
+        install_title="Set Up…", status_text="Sessions that run in Claude’s cloud",
     )
-    claude_status = add_hook_row(
-        "Claude", 470, "installClaudeHooks:", "uninstallClaudeHooks:"
-    )
-    grok_status = add_hook_row(
-        "Grok", 444, "installGrokHooks:", "uninstallGrokHooks:"
-    )
-    cursor_status = add_hook_row(
-        "Cursor", 418, "installCursorHooks:", "uninstallCursorHooks:"
-    )
-    junie_status = add_hook_row(
-        "Junie", 392, "installJunieHooks:", "uninstallJunieHooks:"
-    )
-
+    grok_status = add_hook_row("Grok", "installGrokHooks:", "uninstallGrokHooks:")
+    cursor_status = add_hook_row("Cursor", "installCursorHooks:", "uninstallCursorHooks:")
+    junie_status = add_hook_row("Junie", "installJunieHooks:", "uninstallJunieHooks:")
     opencode_status = add_hook_row(
-        "OpenCode", 366, "installOpenCodePlugin:", "uninstallOpenCodePlugin:"
+        "OpenCode", "installOpenCodePlugin:", "uninstallOpenCodePlugin:"
     )
-
-    herdr_status = add_hook_row(
-        "Herdr", 340, "installHerdrPlugin:", "uninstallHerdrPlugin:"
-    )
-
+    herdr_status = add_hook_row("Herdr", "installHerdrPlugin:", "uninstallHerdrPlugin:")
     t3code_status = add_hook_row(
-        "T3 Code", 314, "installT3CodeMonitoring:", "uninstallT3CodeMonitoring:",
+        "T3 Code", "installT3CodeMonitoring:", "uninstallT3CodeMonitoring:",
         install_title="Enable", uninstall_title="Disable",
     )
-
     antigravity_status = add_hook_row(
-        "Antigravity", 288, "installAntigravityHooks:", "uninstallAntigravityHooks:"
+        "Antigravity", "installAntigravityHooks:", "uninstallAntigravityHooks:"
     )
-
     chatgpt_cloud_status = add_hook_row(
-        "ChatGPT", 262, "enableChatGptCloudMonitoring:", "disableChatGptCloudMonitoring:",
+        "ChatGPT", "enableChatGptCloudMonitoring:", "disableChatGptCloudMonitoring:",
         install_title="Enable", uninstall_title="Disable",
     )
 
-    add_separator(agents_tab, section_x, 248, tab_width - 48)
-    add_label(agents_tab, "Session Opening", section_x, 222, 240, 24)
-    add_label(agents_tab, "Terminal App", primary_action_x, 222, 200, 24)
+    y += row_pitch - row_to_separator
+    add_separator(agents_tab, section_x, y, tab_width - 2 * section_x)
+    y -= separator_to_heading
+    add_label(agents_tab, "Session Opening", section_x, y, 240, 24)
+    add_label(
+        agents_tab, "Terminal App", primary_action_x + button_inset, y,
+        actions_width - button_inset, 24,
+    )
+    y -= heading_to_row
 
-    add_label(agents_tab, "Codex", label_x, 186, 90, 22)
-    codex_opener = add_provider_opener_popup(
-        agents_tab, "codex", value_x, 184, target, width=value_width
-    )
-    add_label(agents_tab, "Claude", label_x, 158, 90, 22)
-    claude_opener = add_provider_opener_popup(
-        agents_tab, "claude", value_x, 156, target, width=value_width
-    )
-    add_label(agents_tab, "Grok", label_x, 130, 90, 22)
-    grok_opener = add_provider_opener_popup(
-        agents_tab, "grok", value_x, 128, target, width=value_width
-    )
-    add_label(agents_tab, "Junie", label_x, 102, 90, 22)
-    junie_opener = add_provider_opener_popup(
-        agents_tab, "junie", value_x, 100, target, width=value_width
-    )
+    openers = {}
+    opener_rows = []
+    for provider, title in (
+        ("codex", "Codex"), ("claude", "Claude"), ("grok", "Grok"),
+        ("junie", "Junie"), ("t3code", "T3 Code"),
+    ):
+        add_label(agents_tab, title, label_x, y, label_width, 22)
+        openers[provider] = add_provider_opener_popup(
+            agents_tab, provider, value_x, y - 2, target, width=value_width
+        )
+        opener_rows.append(y)
+        y -= popup_pitch
+    codex_opener = openers["codex"]
+    claude_opener = openers["claude"]
+    grok_opener = openers["grok"]
+    junie_opener = openers["junie"]
+    t3code_opener = openers["t3code"]
 
-    add_label(agents_tab, "T3 Code", label_x, 74, 90, 22)
-    t3code_opener = add_provider_opener_popup(
-        agents_tab, "t3code", value_x, 72, target, width=value_width
-    )
-
+    # The terminal controls share the opener rows: the picker on the first, the
+    # installed list across the next two, and Choose… on the fourth.
     terminal_popup = add_terminal_popup(
-        agents_tab, primary_action_x, 184, target, width=200
+        agents_tab, primary_action_x + popup_inset, opener_rows[0] - 2, target,
+        width=actions_width - 2 * popup_inset,
     )
     custom_terminal_path = add_label(
-        agents_tab, "", primary_action_x, 152, 200, 22
+        agents_tab, "", primary_action_x + button_inset, opener_rows[2],
+        actions_width - 2 * button_inset, popup_pitch + 22,
     )
     add_button(
-        agents_tab,
-        "Choose...",
-        secondary_action_x,
-        116,
-        100,
-        28,
-        target,
-        "chooseSessionTerminal:",
+        agents_tab, "Choose…", secondary_action_x, opener_rows[3] - 4, action_width, 28,
+        target, "chooseSessionTerminal:",
     )
 
-    add_separator(agents_tab, section_x, 66, tab_width - 48)
-    add_label(agents_tab, "Transcript Monitoring", section_x, 40, 240, 24)
+    y += popup_pitch - row_to_separator
+    add_separator(agents_tab, section_x, y, tab_width - 2 * section_x)
+    y -= separator_to_heading
+    add_label(agents_tab, "Transcript Monitoring", section_x, y, 240, 24)
+    y -= heading_to_row - 2
     codex_transcripts = add_checkbox(
-        agents_tab,
-        "CLI fallback: Codex transcripts",
-        32,
-        18,
-        260,
-        24,
-        target,
-        "toggleCodexTranscripts:",
+        agents_tab, "CLI fallback: Codex transcripts", label_x, y,
+        tab_width // 2 - label_x - gutter, 24, target, "toggleCodexTranscripts:",
     )
     claude_transcripts = add_checkbox(
-        agents_tab,
-        "CLI fallback: Claude transcripts",
-        312,
-        18,
-        260,
-        24,
-        target,
-        "toggleClaudeTranscripts:",
+        agents_tab, "CLI fallback: Claude transcripts", tab_width // 2, y,
+        tab_width // 2 - label_x, 24, target, "toggleClaudeTranscripts:",
     )
 
     add_label(agent_animations_tab, "Profile", 32, 360, 56, 24)
