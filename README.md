@@ -585,21 +585,22 @@ reconnects. Use Herdr to open those sessions.
 Use `herdr plugin log list --plugin sidepulse.status` to check plugin errors.
 Use `sidepulse setup herdr --uninstall` to remove it.
 
-### ChatGPT cloud conversations
+### Codex cloud threads
 
-Conversations that run on OpenAI's servers never fire local Codex hooks. While
-the ChatGPT desktop app is running, the SidePulse service reads the app's local
-thread catalog (`~/.codex/sqlite/codex.db`, read-only) every few seconds and
-shows a cloud conversation as working while its turn is streaming and as
-completed when it finishes. A finished conversation clears once you read it in
-the app. These sessions appear as Codex sessions with the origin **ChatGPT
-Cloud**. No setup or network access is needed. It is on by default; turn it
-off with **Disable** next to ChatGPT in Settings → Agents.
+Codex threads that run on OpenAI's servers never fire local Codex hooks. While
+the ChatGPT desktop app is running on macOS, the SidePulse service follows the
+app's own log (`~/Library/Logs/com.openai.codex`, read-only) and shows a cloud
+thread as working when a turn starts, as Ask when it poses a question or needs
+an approval, and as completed when the turn finishes. These sessions appear as
+Codex sessions with the origin **ChatGPT Cloud**. No setup or network access is
+needed. It is on by default; turn it off with **Disable** next to ChatGPT in
+Settings → Agents.
 
-The catalog carries no question or approval state, so a cloud conversation
-that is waiting for you shows as working or completed, never as Ask. Nothing is
-reported while the desktop app is closed, and conversations that were already
-unread when the service started are not shown.
+Only events logged after the service starts are seen, and nothing is reported
+while the desktop app is closed. The app does not log every completion or
+request, so a state can occasionally be missed; a question dismissed without an
+answer stays on Ask until the thread's next turn. A session left on working or
+Ask clears after 12 hours.
 
 ## Battery LEDs
 

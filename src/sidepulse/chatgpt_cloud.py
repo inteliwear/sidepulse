@@ -1,13 +1,17 @@
-"""Report ChatGPT cloud conversations from the desktop app's local thread catalog.
+"""Report Codex cloud threads from the ChatGPT desktop app's local log.
 
-Cloud turns run on OpenAI's servers, so no local Codex hook fires for them. The
-ChatGPT desktop app mirrors each conversation's server-side ``async_status`` in
-its catalog database while it is running; that column is the only local signal.
+Cloud turns run on OpenAI's servers, so no local Codex hook fires for them.
+While the ChatGPT desktop app is running, threads on its hosted ("durable")
+host leave log lines when a turn starts, when its completion notification
+arrives, and when the thread asks a question or needs an approval.
 """
 
 from __future__ import annotations
 
+import calendar
+import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -21,107 +25,187 @@ from .program_status import CONTEXT_LIMITS, SESSION_CLOSED_EVENT, hook_scope
 
 
 POLL_SECONDS = 3
-# The app's async_status values: 3 is a streaming turn, 4 a finished unread one.
-STREAMING, UNREAD = 3, 4
-# A streaming row this old was left behind by an app that stopped syncing.
+# A turn or request this old was left behind by an app that stopped logging.
 STALE_SECONDS = 12 * 60 * 60
 CLOUD_EVENT = "ChatGPTCloud"
 CLOUD_ORIGIN = "ChatGPT Cloud"
-QUERY = """SELECT thread_id, display_title, chatgpt_async_status, source_updated_at
-           FROM local_thread_catalog
-           WHERE source_kind = 'chatgpt' AND missing_candidate = 0
-             AND chatgpt_async_status IN (3, 4)"""
+HOSTED = "durable"
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_STAMP = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d+)?Z ")
+_TURN_START = re.compile(rf"Reasoning summary turn-start config resolved conversationId=({_UUID})")
+_TURN_COMPLETE = re.compile(rf"\[desktop-notifications\] received turn-complete conversationId=({_UUID})")
+# A blocking request pauses its turn; an async question outlives the turn.
+_REQUEST = re.compile(rf"\[desktop-notifications\] received (question|approval) conversationId=({_UUID})")
+_ASYNC_QUESTION = re.compile(rf'notificationId=async-question-\["[^"]*","[^"]*","[^"]*","({_UUID})"')
+_TURN_ACTIVITY = re.compile(rf"Reasoning summary item completed .*threadId=({_UUID})")
+_HOSTED_THREAD = re.compile(rf'hostId={HOSTED} (?:.* )?threadId=({_UUID})|"{HOSTED}","({_UUID})"')
+MAX_LOG_READ = 8 * 1024 * 1024
 
 
-def catalog_path() -> Path:
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    return home.expanduser().absolute() / "sqlite" / "codex.db"
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
 
 
-class ChatGptCloudMonitor:
-    def __init__(self, submit: Callable[[dict], dict], path: Path | None = None):
+def desktop_log_root() -> Path:
+    return Path.home() / "Library" / "Logs" / "com.openai.codex"
+
+
+class HostedThreadMonitor:
+    """Follow the desktop app's log for turns of threads on its hosted host."""
+
+    def __init__(
+        self, submit: Callable[[dict], dict], log_root: Path | None = None, state_path: Path | None = None,
+    ):
         self.submit = submit
-        self.path = path or catalog_path()
-        self.started = time.time()
-        self.reported: dict[str, dict] = {}
+        self.log_root = log_root or desktop_log_root()
+        self.state_path = state_path or codex_home() / ".codex-global-state.sqlite"
+        self.offsets: dict[Path, int] | None = None
+        self.hosted: set[str] = set()
+        # Threads with an unfinished turn or open request: state, kind, sticky, since, report.
+        self.threads: dict[str, dict] = {}
 
-    def read(self) -> dict[str, tuple[int, str, float]] | None:
-        """Return active rows, or None when the catalog cannot say anything."""
-        if not self.path.exists():
-            return None
+    def log_files(self) -> list[Path]:
+        now = time.time()
+        files: list[Path] = []
+        for day in (now - 86400, now):
+            files += sorted((self.log_root / time.strftime("%Y/%m/%d", time.gmtime(day))).glob("*.log"))
+        return files
+
+    def new_lines(self) -> list[tuple[float, str]]:
+        files = self.log_files()
+        if self.offsets is None:
+            # Only turns that begin after startup have a known end.
+            self.offsets = {path: path.stat().st_size for path in files}
+            return []
+        lines = []
+        for path in files:
+            offset = self.offsets.get(path, 0)
+            size = path.stat().st_size
+            if size < offset:
+                offset = 0
+            if size == offset:
+                continue
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                chunk = stream.read(min(size - offset, MAX_LOG_READ))
+            end = chunk.rfind(b"\n") + 1
+            self.offsets[path] = offset + end
+            for line in chunk[:end].decode("utf-8", errors="replace").splitlines():
+                stamp = _STAMP.match(line)
+                if stamp:
+                    seconds = calendar.timegm(tuple(int(part) for part in stamp.groups()[:6]))
+                    lines.append((seconds + float(stamp.group(7) or 0), line))
+        self.offsets = {path: offset for path, offset in self.offsets.items() if path in files}
+        lines.sort(key=lambda item: item[0])
+        return lines
+
+    def app_state(self) -> tuple[dict, dict]:
+        """Return the app's thread-to-host map and its thread descriptions."""
+        hosts, titles = {}, {}
         try:
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-                return {row[0]: (row[2], row[1] or "", row[3]) for row in db.execute(QUERY)}
-        except sqlite3.OperationalError as exc:
-            if "locked" in str(exc) or "busy" in str(exc):
-                raise
-            # A closed app leaves a database that read-only connections cannot
-            # open, and older app versions lack the status column.
-            return None
+            with closing(sqlite3.connect(self.state_path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+                rows = db.execute(
+                    "SELECT key, value FROM settings"
+                    " WHERE key IN ('thread-project-membership-host-ids', 'thread-descriptions-v1')"
+                ).fetchall()
+            for key, value in rows:
+                value = json.loads(value)
+                if isinstance(value, dict):
+                    (hosts if key.startswith("thread-project") else titles).update(value)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+        return hosts, titles
 
     def poll(self, enabled: bool = True) -> None:
-        rows = self.read() if enabled else None
+        lines = self.new_lines() if enabled and self.log_root.exists() else []
+        if not enabled:
+            self.offsets = None
         now = time.time()
-        reports = {}
-        for thread_id, (status, title, updated_at) in (rows or {}).items():
-            if status == STREAMING:
-                if now - updated_at > STALE_SECONDS:
+        changed: dict[str, dict] = {}
+        for _, line in lines:
+            hosted = _HOSTED_THREAD.search(line)
+            if hosted:
+                self.hosted.add(hosted.group(1) or hosted.group(2))
+            for pattern in (_TURN_START, _TURN_COMPLETE, _REQUEST, _ASYNC_QUESTION, _TURN_ACTIVITY):
+                match = pattern.search(line)
+                if not match:
                     continue
-                state = "working"
-            elif thread_id in self.reported or updated_at >= self.started - 60:
-                state = "done"
-            else:
-                continue  # Unread before this monitor started.
-            reports[thread_id] = self.report(thread_id, state, title)
+                thread_id = match.group(match.lastindex)
+                thread = changed.get(thread_id) or dict(self.threads.get(thread_id) or {"state": None})
+                waiting = thread["state"] == "blocked"
+                if pattern is _TURN_START:
+                    thread.update(state="working", kind=None, sticky=False)
+                elif pattern is _TURN_COMPLETE:
+                    if not (waiting and thread["sticky"]):
+                        thread.update(state="done", kind=None, sticky=False)
+                elif pattern is _REQUEST:
+                    kind = "question" if match.group(1) == "question" else "permission"
+                    thread.update(state="blocked", kind=kind, sticky=False)
+                elif pattern is _ASYNC_QUESTION:
+                    thread.update(state="blocked", kind="question", sticky=True)
+                elif waiting and not thread["sticky"]:
+                    thread.update(state="working", kind=None)  # The request was answered.
+                else:
+                    continue
+                changed[thread_id] = thread
 
-        for thread_id in self.reported.keys() - reports.keys():
-            previous = self.reported.pop(thread_id)
-            if rows is not None and previous["status"]["state"] == "working":
-                # The turn ended and the conversation was already open and read.
-                self.submit({**previous, "status": {**previous["status"], "state": "done"}})
-            else:
-                # Read by the user, or the app stopped reporting on it.
+        hosts = titles = None
+        for thread_id, thread in changed.items():
+            if hosts is None:
+                hosts, titles = self.app_state()
+            if thread_id not in self.hosted and hosts.get(thread_id) != HOSTED:
+                continue  # Local threads report through their own hooks.
+            title = titles.get(thread_id)
+            report = status_report(thread_id, thread["state"], title if isinstance(title, str) else "")
+            if thread["kind"]:
+                report["status"]["kind"] = thread["kind"]
+            previous = self.threads.pop(thread_id, None)
+            if thread["state"] != "done":
+                self.threads[thread_id] = {**thread, "since": now, "report": report}
+            if previous is None or previous["report"] != report:
+                self.submit(report)
+
+        for thread_id, thread in list(self.threads.items()):
+            if not enabled or now - thread["since"] > STALE_SECONDS:
+                del self.threads[thread_id]
                 self.submit({
-                    "v": 1, "type": "program_status", "scope": previous["scope"],
+                    "v": 1, "type": "program_status", "scope": thread["report"]["scope"],
                     "status": {"state": "clear"}, "context": {"event_name": SESSION_CLOSED_EVENT},
                 })
-        for thread_id, report in reports.items():
-            if self.reported.get(thread_id) != report:
-                self.submit(report)
-                self.reported[thread_id] = report
-
-    @staticmethod
-    def report(thread_id: str, state: str, title: str) -> dict:
-        status = {"state": state, "app": "codex"}
-        context = {
-            "provider": "codex", "session_id": clean_text(thread_id, CONTEXT_LIMITS["session_id"]),
-            "event_name": CLOUD_EVENT, "origin": CLOUD_ORIGIN,
-        }
-        if title:
-            status["title"] = clean_text(title, 192)
-            context.update(title=clean_text(title, CONTEXT_LIMITS["title"]), title_source="session")
-        return {
-            "v": 1, "type": "program_status", "scope": hook_scope("codex", thread_id),
-            "status": status, "context": context,
-        }
 
 
-def monitoring_status_label(enabled: bool, path: Path | None = None) -> str:
+def status_report(thread_id: str, state: str, title: str) -> dict:
+    status = {"state": state, "app": "codex"}
+    context = {
+        "provider": "codex", "session_id": clean_text(thread_id, CONTEXT_LIMITS["session_id"]),
+        "event_name": CLOUD_EVENT, "origin": CLOUD_ORIGIN,
+    }
+    if title:
+        status["title"] = clean_text(title, 192)
+        context.update(title=clean_text(title, CONTEXT_LIMITS["title"]), title_source="session")
+    return {
+        "v": 1, "type": "program_status", "scope": hook_scope("codex", thread_id),
+        "status": status, "context": context,
+    }
+
+
+def monitoring_status_label(enabled: bool, log_root: Path | None = None) -> str:
     if not enabled:
         return "Disabled"
-    if not (path or catalog_path()).exists():
+    if not (log_root or desktop_log_root()).exists():
         return "Enabled · Waiting for the ChatGPT app"
-    return "Enabled · Watching cloud conversations"
+    return "Enabled · Watching cloud threads"
 
 
 def monitor_chatgpt_cloud(stop: threading.Event, submit: Callable[[dict], dict]) -> None:
     from .settings import load_settings
 
-    monitor = ChatGptCloudMonitor(submit)
+    monitor = HostedThreadMonitor(submit)
     last_error = None
     while not stop.is_set():
         try:
-            monitor.poll(load_settings().chatgpt_cloud_enabled)
+            enabled = load_settings().chatgpt_cloud_enabled
+            monitor.poll(enabled)
             last_error = None
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
             if str(exc) != last_error:
