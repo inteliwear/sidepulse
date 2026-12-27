@@ -91,3 +91,29 @@ def test_unreadable_catalog_clears_working_sessions(tmp_path):
     sqlite3.connect(path).execute("CREATE TABLE local_thread_catalog (thread_id TEXT)").connection.close()
     monitor.poll()
     assert modes(state) == {}
+
+
+def test_disabling_clears_sessions_and_setting_round_trips(tmp_path, monkeypatch):
+    from sidepulse import settings
+    from sidepulse.chatgpt_cloud import monitoring_status_label
+    from sidepulse.install import configure_chatgpt_cloud_monitoring
+
+    path = tmp_path / "codex.db"
+    db = catalog(path)
+    state = ProgramState(publisher="test")
+    monitor = ChatGptCloudMonitor(state.submit, path)
+    put(db, "cloud", 3)
+    monitor.poll(True)
+    assert modes(state) == {"cloud": "working"}
+    monitor.poll(False)
+    assert modes(state) == {}
+
+    monkeypatch.setattr(settings, "default_settings_path", lambda: tmp_path / "settings.json")
+    assert settings.load_settings(tmp_path / "settings.json").chatgpt_cloud_enabled
+    assert configure_chatgpt_cloud_monitoring(False)
+    assert not settings.load_settings(tmp_path / "settings.json").chatgpt_cloud_enabled
+    assert not configure_chatgpt_cloud_monitoring(False)
+
+    assert monitoring_status_label(False, path) == "Disabled"
+    assert monitoring_status_label(True, path) == "Enabled · Watching cloud conversations"
+    assert monitoring_status_label(True, tmp_path / "missing.db") == "Enabled · Waiting for the ChatGPT app"

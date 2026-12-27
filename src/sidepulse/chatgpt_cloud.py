@@ -59,8 +59,8 @@ class ChatGptCloudMonitor:
             # open, and older app versions lack the status column.
             return None
 
-    def poll(self) -> None:
-        rows = self.read()
+    def poll(self, enabled: bool = True) -> None:
+        rows = self.read() if enabled else None
         now = time.time()
         reports = {}
         for thread_id, (status, title, updated_at) in (rows or {}).items():
@@ -106,12 +106,22 @@ class ChatGptCloudMonitor:
         }
 
 
+def monitoring_status_label(enabled: bool, path: Path | None = None) -> str:
+    if not enabled:
+        return "Disabled"
+    if not (path or catalog_path()).exists():
+        return "Enabled · Waiting for the ChatGPT app"
+    return "Enabled · Watching cloud conversations"
+
+
 def monitor_chatgpt_cloud(stop: threading.Event, submit: Callable[[dict], dict]) -> None:
+    from .settings import load_settings
+
     monitor = ChatGptCloudMonitor(submit)
     last_error = None
     while not stop.is_set():
         try:
-            monitor.poll()
+            monitor.poll(load_settings().chatgpt_cloud_enabled)
             last_error = None
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
             if str(exc) != last_error:

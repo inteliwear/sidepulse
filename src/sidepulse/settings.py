@@ -401,6 +401,7 @@ class AgentMonitorSettings:
     session_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS
     hide_sessions_on_exit: bool = False
     t3code_enabled: bool = False
+    chatgpt_cloud_enabled: bool = True
     sleep_prevention_min_battery_percent: float = DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
     history_timeframe_seconds: float = DEFAULT_HISTORY_TIMEFRAME_SECONDS
     setup_screen_completed: bool = False
@@ -418,6 +419,9 @@ class AgentMonitorSettings:
 
     def with_t3code_monitoring(self, enabled: bool) -> "AgentMonitorSettings":
         return replace(self, t3code_enabled=enabled)
+
+    def with_chatgpt_cloud_monitoring(self, enabled: bool) -> "AgentMonitorSettings":
+        return replace(self, chatgpt_cloud_enabled=enabled)
 
     def with_transcript_provider(self, provider: str, enabled: bool) -> "AgentMonitorSettings":
         if provider == "codex":
@@ -886,6 +890,7 @@ class AgentMonitorSettings:
             "dark_hours": {**asdict(self.dark_hours), "weekdays": list(self.dark_hours.weekdays)},
             "antigravity_access_explained": self.antigravity_access_explained,
             "t3code_enabled": self.t3code_enabled,
+            "chatgpt_cloud_enabled": self.chatgpt_cloud_enabled,
             "phone_session_sync": dict(sorted(self.phone_session_sync.items())),
             "devices": [device.to_dict() for device in self.devices],
             "sleep_prevention_policy": self.sleep_prevention_policy,
@@ -1089,6 +1094,7 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
         session_timeout_seconds=session_timeout,
         hide_sessions_on_exit=_bool_setting(agent_list.get("hide_sessions_on_exit"), False),
         t3code_enabled=_bool_setting(data.get("t3code_enabled"), False),
+        chatgpt_cloud_enabled=_bool_setting(data.get("chatgpt_cloud_enabled"), True),
         sleep_prevention_min_battery_percent=normalize_percent_setting(
             sleep_prevention.get(
                 "min_battery_percent",

@@ -448,6 +448,17 @@ def configure_t3code_monitoring(enabled: bool, *, dry_run: bool = False) -> Inst
     return InstallResult("t3code", config, None, changed, dry_run=dry_run, note=note)
 
 
+def configure_chatgpt_cloud_monitoring(enabled: bool) -> bool:
+    from .settings import default_settings_path, load_settings, save_settings
+
+    config = default_settings_path()
+    settings = load_settings(config)
+    changed = settings.chatgpt_cloud_enabled != enabled
+    if changed:
+        save_settings(settings.with_chatgpt_cloud_monitoring(enabled), config)
+    return changed
+
+
 def opencode_plugin_source() -> str:
     from importlib.resources import files
 

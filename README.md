@@ -593,7 +593,8 @@ thread catalog (`~/.codex/sqlite/codex.db`, read-only) every few seconds and
 shows a cloud conversation as working while its turn is streaming and as
 completed when it finishes. A finished conversation clears once you read it in
 the app. These sessions appear as Codex sessions with the origin **ChatGPT
-Cloud**. No setup or network access is needed.
+Cloud**. No setup or network access is needed. It is on by default; turn it
+off with **Disable** next to ChatGPT in Settings → Agents.
 
 The catalog carries no question or approval state, so a cloud conversation
 that is waiting for you shows as working or completed, never as Ask. Nothing is

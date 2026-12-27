@@ -912,6 +912,7 @@ class WindowBuildTests(StatusBarTestCase):
             "opencode_hook_status",
             "herdr_hook_status",
             "t3code_status",
+            "chatgpt_cloud_status",
             "t3code_session_opener",
             "codex_session_opener",
             "claude_session_opener",

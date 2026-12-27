@@ -119,6 +119,7 @@ from .herdr import (
     executable_path as herdr_executable_path,
 )
 from .install import (
+    configure_chatgpt_cloud_monitoring,
     configure_t3code_monitoring,
     configure_antigravity_hooks,
     install_claude_hooks,
@@ -410,7 +411,7 @@ SIDEPULSE_NOTCH_FEATURE_ENABLED = True
 STATUS_BAR_MAX_LINES_PER_SOURCE = 500
 SETTINGS_WINDOW_WIDTH = 680
 SETTINGS_WINDOW_HEIGHT = 560
-SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 80
+SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 106
 SETTINGS_ANIMATIONS_WINDOW_WIDTH = 720
 SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 500
 SETTINGS_TAB_Y = 44
@@ -1060,6 +1061,24 @@ class StatusBarController(NSObject):
         self.set_settings_message(message)
         self.refresh_settings_window()
 
+    @objc.IBAction
+    def enableChatGptCloudMonitoring_(self, _sender):
+        self.update_chatgpt_cloud_monitoring(True)
+
+    @objc.IBAction
+    def disableChatGptCloudMonitoring_(self, _sender):
+        self.update_chatgpt_cloud_monitoring(False)
+
+    def update_chatgpt_cloud_monitoring(self, enabled: bool) -> None:
+        try:
+            configure_chatgpt_cloud_monitoring(enabled)
+            self.settings = load_settings()
+            message = f"ChatGPT cloud monitoring {'enabled' if enabled else 'disabled'}."
+        except OSError as exc:
+            message = f"Could not update ChatGPT cloud monitoring: {exc}"
+        self.set_settings_message(message)
+        self.refresh_settings_window()
+
     def update_herdr_plugin(self, *, uninstall: bool) -> None:
         try:
             message = configure_herdr_plugin(uninstall=uninstall)
@@ -1590,6 +1609,12 @@ class StatusBarController(NSObject):
         if eject_uninstall is not None:
             eject_uninstall.setEnabled_(eject_installed)
         self.refresh_t3_monitoring()
+        from .chatgpt_cloud import monitoring_status_label
+
+        set_field_value(
+            self.settings_fields.get("chatgpt_cloud_status"),
+            monitoring_status_label(self.settings.chatgpt_cloud_enabled),
+        )
 
     def refresh_t3_monitoring(self, runtime=None) -> None:
         setup_status = self.setup_fields.get("t3code_status")
@@ -4372,7 +4397,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     secondary_action_x = 500
     value_width = primary_action_x - value_x - 5
 
-    add_label(agents_tab, "Agent Integrations", section_x, 504, 240, 24)
+    add_label(agents_tab, "Agent Integrations", section_x, 530, 240, 24)
 
     def add_hook_row(
         title: str,
@@ -4408,36 +4433,41 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         return status
 
     codex_status = add_hook_row(
-        "Codex", 470, "installCodexHooks:", "uninstallCodexHooks:"
+        "Codex", 496, "installCodexHooks:", "uninstallCodexHooks:"
     )
     claude_status = add_hook_row(
-        "Claude", 444, "installClaudeHooks:", "uninstallClaudeHooks:"
+        "Claude", 470, "installClaudeHooks:", "uninstallClaudeHooks:"
     )
     grok_status = add_hook_row(
-        "Grok", 418, "installGrokHooks:", "uninstallGrokHooks:"
+        "Grok", 444, "installGrokHooks:", "uninstallGrokHooks:"
     )
     cursor_status = add_hook_row(
-        "Cursor", 392, "installCursorHooks:", "uninstallCursorHooks:"
+        "Cursor", 418, "installCursorHooks:", "uninstallCursorHooks:"
     )
     junie_status = add_hook_row(
-        "Junie", 366, "installJunieHooks:", "uninstallJunieHooks:"
+        "Junie", 392, "installJunieHooks:", "uninstallJunieHooks:"
     )
 
     opencode_status = add_hook_row(
-        "OpenCode", 340, "installOpenCodePlugin:", "uninstallOpenCodePlugin:"
+        "OpenCode", 366, "installOpenCodePlugin:", "uninstallOpenCodePlugin:"
     )
 
     herdr_status = add_hook_row(
-        "Herdr", 314, "installHerdrPlugin:", "uninstallHerdrPlugin:"
+        "Herdr", 340, "installHerdrPlugin:", "uninstallHerdrPlugin:"
     )
 
     t3code_status = add_hook_row(
-        "T3 Code", 288, "installT3CodeMonitoring:", "uninstallT3CodeMonitoring:",
+        "T3 Code", 314, "installT3CodeMonitoring:", "uninstallT3CodeMonitoring:",
         install_title="Enable", uninstall_title="Disable",
     )
 
     antigravity_status = add_hook_row(
-        "Antigravity", 262, "installAntigravityHooks:", "uninstallAntigravityHooks:"
+        "Antigravity", 288, "installAntigravityHooks:", "uninstallAntigravityHooks:"
+    )
+
+    chatgpt_cloud_status = add_hook_row(
+        "ChatGPT", 262, "enableChatGptCloudMonitoring:", "disableChatGptCloudMonitoring:",
+        install_title="Enable", uninstall_title="Disable",
     )
 
     add_separator(agents_tab, section_x, 248, tab_width - 48)
@@ -4729,6 +4759,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "opencode_hook_status": opencode_status,
         "herdr_hook_status": herdr_status,
         "t3code_status": t3code_status,
+        "chatgpt_cloud_status": chatgpt_cloud_status,
         "t3code_diagnostics_status": t3code_diagnostics_status,
         "t3code_log_directory": t3code_log_directory,
         "t3code_links": t3code_links,
