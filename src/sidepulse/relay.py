@@ -124,6 +124,31 @@ def relay_link_command(config: RelayConfig) -> str:
     return command
 
 
+CLAUDE_HOOKS_INSTALLER = "https://raw.githubusercontent.com/inteliwear/sidepulse/main/scripts/claude-hooks.sh"
+
+
+def claude_cloud_prompt(link_command: str) -> str:
+    """A prompt that has Claude add the hooks installer to a cloud environment.
+
+    Cloud sessions can't run `sidepulse link`, so the code travels in the
+    environment's setup script, which also needs the bridge host allowed.
+    """
+    import shlex
+
+    words = str(link_command).split()
+    code = words[-1] if words else ""
+    server = next((word.split("=", 1)[1] for word in words if word.startswith("SIDEPULSE_SERVER=")), "")
+    host = urllib.parse.urlparse(server or DEFAULT_BRIDGE_SERVER).hostname or ""
+    argument = shlex.quote(f"SIDEPULSE_SERVER={server} {code}") if server else code
+    return "\n".join((
+        "Set up SidePulse for my Claude Code cloud environment.",
+        "1. Add this line to the environment's setup script:",
+        f"   curl -fsSL {CLAUDE_HOOKS_INSTALLER} | bash -s -- {argument}",
+        f"2. Allow network access to the host {host} by adding it to the environment's allowed domains.",
+        "Keep everything else in the environment as it is, then tell me to start a new session.",
+    ))
+
+
 def clean_channel(value: object, *, required: bool = False) -> str:
     channel = str(value or "").strip()
     if channel and (

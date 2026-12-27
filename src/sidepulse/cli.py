@@ -60,6 +60,7 @@ from .links import (
 from .relay import (
     configure_outbound_channel,
     ensure_receiver_config,
+    claude_cloud_prompt,
     relay_link_command,
 )
 from .lid_sleep import (
@@ -684,7 +685,16 @@ def cmd_sidepulse_link(args: argparse.Namespace) -> int:
     print()
     print("Run this command on the VM or other computer:")
     print()
-    print(f"  {relay_link_command(relay_config)}")
+    link_command = relay_link_command(relay_config)
+    print(f"  {link_command}")
+    print()
+    print("Link Claude Code cloud sessions")
+    print()
+    print("Paste this prompt into Claude, or add the line and the host to the")
+    print("cloud environment's settings yourself:")
+    print()
+    for line in claude_cloud_prompt(link_command).splitlines():
+        print(f"  {line}")
     print()
 
     results: queue.Queue[IOSLink] = queue.Queue()

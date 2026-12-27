@@ -21,6 +21,7 @@ from sidepulse.relay import (
     ensure_receiver_config,
     load_relay_config,
     new_relay_channel,
+    claude_cloud_prompt,
     relay_link_command,
 )
 from sidepulse.service import SidePulseService
@@ -29,6 +30,15 @@ from sidepulse.settings import AgentMonitorSettings
 
 
 class RelayConfigTests(unittest.TestCase):
+    def test_cloud_prompt_carries_the_code_and_the_host_to_allow(self) -> None:
+        prompt = claude_cloud_prompt(f"sidepulse link {'a' * 22}")
+        self.assertIn(f"scripts/claude-hooks.sh | bash -s -- {'a' * 22}\n", prompt)
+        self.assertIn("the host bridge.sidepulse.io ", prompt)
+
+        custom = claude_cloud_prompt(f"SIDEPULSE_SERVER=https://relay.example.test sidepulse link {'a' * 22}")
+        self.assertIn(f"bash -s -- 'SIDEPULSE_SERVER=https://relay.example.test {'a' * 22}'\n", custom)
+        self.assertIn("the host relay.example.test ", custom)
+
     def test_receiver_code_is_persistent_and_128_bit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "relay.json"

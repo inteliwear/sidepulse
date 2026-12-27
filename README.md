@@ -506,8 +506,9 @@ environment instead. It needs only `python3` and `curl` there: it downloads one
 standard-library script, and each hook posts the session's state through the
 same relay as a linked computer.
 
-1. Run `sidepulse link` on the computer with your SidePulse and copy the code
-   it prints.
+1. Run `sidepulse link` on the computer with your SidePulse. Under **Link
+   Claude Code cloud sessions** it prints a prompt with your code filled in.
+   Paste it into Claude to have it do steps 2 and 3, or do them yourself.
 2. In the cloud environment's settings, add this line to the setup script:
 
    ```sh
