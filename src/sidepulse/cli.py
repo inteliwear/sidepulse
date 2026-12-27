@@ -31,12 +31,14 @@ from .install import (
     configure_antigravity_hooks,
     install_claude_hooks,
     install_codex_hooks,
+    install_copilot_hooks,
     install_cursor_hooks,
     install_grok_hooks,
     install_junie_hooks,
     install_opencode_plugin,
     uninstall_claude_hooks,
     uninstall_codex_hooks,
+    uninstall_copilot_hooks,
     uninstall_cursor_hooks,
     uninstall_grok_hooks,
     uninstall_junie_hooks,
@@ -193,6 +195,7 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     setup.add_argument("--cursor-log", type=Path, help="Cursor JSONL log path.")
     setup.add_argument("--antigravity-log", type=Path, help="Antigravity JSONL log path.")
     setup.add_argument("--junie-log", type=Path, help="Junie JSONL log path.")
+    setup.add_argument("--copilot-log", type=Path, help="GitHub Copilot JSONL log path.")
     setup.add_argument("--dry-run", action="store_true", help="Show what would change.")
     setup.add_argument(
         "--no-agent-monitor",
@@ -1270,6 +1273,8 @@ def install_hook_results(args: argparse.Namespace):
             results.append(install_cursor_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "grok":
             results.append(install_grok_hooks(log_path=log_path, dry_run=args.dry_run))
+        elif provider == "copilot":
+            results.append(install_copilot_hooks(log_path=log_path, dry_run=args.dry_run))
         else:
             results.append(install_junie_hooks(log_path=log_path, dry_run=args.dry_run))
     return results
@@ -1314,6 +1319,8 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             results.append(uninstall_cursor_hooks(log_path=log_path, dry_run=args.dry_run))
         elif provider == "grok":
             results.append(uninstall_grok_hooks(log_path=log_path, dry_run=args.dry_run))
+        elif provider == "copilot":
+            results.append(uninstall_copilot_hooks(log_path=log_path, dry_run=args.dry_run))
         else:
             results.append(uninstall_junie_hooks(log_path=log_path, dry_run=args.dry_run))
 
