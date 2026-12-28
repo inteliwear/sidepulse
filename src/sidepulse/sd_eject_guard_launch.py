@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
@@ -500,6 +502,12 @@ def packaged_sd_eject_guard_source():
 
 
 def binary_needs_compile(binary_path: Path, source_path: Path) -> bool:
+    bundled = bundled_sd_eject_guard_binary(source_path)
+    if bundled is not None:
+        try:
+            return binary_path.read_bytes() != bundled.read_bytes()
+        except OSError:
+            return True
     if not binary_path.exists():
         return True
     try:
@@ -510,6 +518,13 @@ def binary_needs_compile(binary_path: Path, source_path: Path) -> bool:
 
 def compile_sd_eject_guard(source_path: Path, binary_path: Path) -> None:
     tmp_binary = binary_path.with_name(f"{binary_path.name}.tmp")
+    bundled = bundled_sd_eject_guard_binary(source_path)
+    if bundled is not None:
+        # Preserve the build-time signature; end users need no compiler/SDK.
+        shutil.copyfile(bundled, tmp_binary)
+        tmp_binary.chmod(0o755)
+        tmp_binary.replace(binary_path)
+        return
     subprocess.run(
         [
             "clang",
@@ -526,6 +541,18 @@ def compile_sd_eject_guard(source_path: Path, binary_path: Path) -> None:
     )
     tmp_binary.chmod(0o755)
     tmp_binary.replace(binary_path)
+
+
+def bundled_sd_eject_guard_binary(source_path: Path) -> Path | None:
+    if not getattr(sys, "frozen", False):
+        return None
+    packaged_source = Path(str(packaged_sd_eject_guard_source()))
+    if source_path.resolve() != packaged_source.resolve():
+        return None  # Explicit custom sources still use the compiler.
+    binary = packaged_source.with_name("sd-eject-guard")
+    if not binary.is_file():
+        raise SdEjectGuardInstallError("The app bundle is missing its prebuilt SD eject helper.")
+    return binary
 
 
 def restart_sd_eject_guard(

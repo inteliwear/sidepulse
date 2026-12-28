@@ -847,7 +847,19 @@ contains only an icon and a script that runs `sidepulse menu`; another app
 already at that path is left untouched. Uninstalling the status-bar indicator
 removes it.
 
-### macOS installer
+### macOS app and installers
+
+Build a self-contained `SidePulse.app` and drag-to-Applications DMG:
+
+```sh
+python3 packaging/build_macos.py --version 0.1.0 --build-number 1.0.0 --unsigned
+```
+
+This creates an ad-hoc signed local test build under `dist/macos/`. See
+[`packaging/README.md`](packaging/README.md) for Developer ID signing,
+notarization, architecture options, and verification. The Mac App Store needs
+additional sandbox/runtime work; the full-featured DMG retains the existing
+integrations.
 
 A signed and notarized PKG release can be built with
 [`packaging/build_macos_pkg.sh`](packaging/build_macos_pkg.sh). See

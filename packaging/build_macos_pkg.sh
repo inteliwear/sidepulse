@@ -3,18 +3,16 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="$(uname -m)"
-BUILD_DIR="$ROOT_DIR/build/macos-pkg"
 DIST_DIR="$ROOT_DIR/dist"
-VENV_DIR="$BUILD_DIR/venv"
-APP_PATH="$BUILD_DIR/pyinstaller/SidePulse.app"
-COMPONENT_PKG="$BUILD_DIR/SidePulse-component.pkg"
 APP_ID="${APP_ID:-io.sidepulse.cli}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 APP_SIGN_IDENTITY="${APP_SIGN_IDENTITY:-}"
 INSTALLER_SIGN_IDENTITY="${INSTALLER_SIGN_IDENTITY:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 ALLOW_UNSIGNED="${ALLOW_UNSIGNED:-0}"
-SIDEPULSE_VERSION="${SIDEPULSE_VERSION:-}"
+SIDEPULSE_VERSION="${SIDEPULSE_VERSION:-0.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-1.0.0}"
 
 if { [ -z "$APP_SIGN_IDENTITY" ] || [ -z "$INSTALLER_SIGN_IDENTITY" ]; } && [ "$ALLOW_UNSIGNED" != "1" ]; then
     echo "Set APP_SIGN_IDENTITY to a Developer ID Application identity and" >&2
@@ -22,42 +20,26 @@ if { [ -z "$APP_SIGN_IDENTITY" ] || [ -z "$INSTALLER_SIGN_IDENTITY" ]; } && [ "$
     exit 2
 fi
 
-rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR" "$DIST_DIR"
-python3 -m venv "$VENV_DIR"
-"$VENV_DIR/bin/python" -m pip install --upgrade pip
-if [ -n "$SIDEPULSE_VERSION" ]; then
-    export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SIDEPULSE="$SIDEPULSE_VERSION"
+mkdir -p "$ROOT_DIR/build/macos-pkg" "$DIST_DIR"
+BUILD_DIR="$(mktemp -d "$ROOT_DIR/build/macos-pkg/build.XXXXXX")"
+COMPONENT_PKG="$BUILD_DIR/SidePulse-component.pkg"
+VERSION="$SIDEPULSE_VERSION"
+APP_LABEL="SidePulse-${VERSION}-${BUILD_NUMBER}-${ARCH}"
+BUILD_ARGS=(--version "$VERSION" --build-number "$BUILD_NUMBER" --arch "$ARCH"
+    --output-dir "$BUILD_DIR/app" --app-only)
+if [ -z "$APP_SIGN_IDENTITY" ]; then
+    BUILD_ARGS+=(--unsigned)
+    APP_LABEL="${APP_LABEL}-local"
 fi
-"$VENV_DIR/bin/python" -m pip install 'pyinstaller>=6.10' "$ROOT_DIR"
-VERSION="$("$VENV_DIR/bin/python" -c 'from importlib.metadata import version; print(version("sidepulse"))')"
-OUTPUT_PKG="$DIST_DIR/SidePulse-${VERSION}-${ARCH}.pkg"
-
-"$VENV_DIR/bin/pyinstaller" \
-    --noconfirm --clean --windowed \
-    --name SidePulse \
-    --osx-bundle-identifier "$APP_ID" \
-    --distpath "$BUILD_DIR/pyinstaller" \
-    --workpath "$BUILD_DIR/work" \
-    --specpath "$BUILD_DIR" \
-    --collect-submodules Cocoa \
-    --collect-data sidepulse.resources \
-    --collect-all libusb_package \
-    "$ROOT_DIR/packaging/sidepulse_entry.py"
-
-/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VERSION" "$APP_PATH/Contents/Info.plist" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_PATH/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VERSION" "$APP_PATH/Contents/Info.plist" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP_PATH/Contents/Info.plist"
-
-if [ -n "$APP_SIGN_IDENTITY" ]; then
-    codesign --force --deep --options runtime --timestamp \
-        --entitlements "$ROOT_DIR/packaging/entitlements.plist" \
-        --sign "$APP_SIGN_IDENTITY" "$APP_PATH"
-    codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-else
-    codesign --force --deep --sign - "$APP_PATH"
+OUTPUT_PKG="$DIST_DIR/${APP_LABEL}.pkg"
+if [ -e "$OUTPUT_PKG" ]; then
+    echo "Refusing to overwrite $OUTPUT_PKG; select another BUILD_NUMBER." >&2
+    exit 2
 fi
+# Notarize the final PKG below, not the intermediate app-only build.
+APP_SIGN_IDENTITY="$APP_SIGN_IDENTITY" APP_ID="$APP_ID" NOTARY_PROFILE="" \
+    "$PYTHON_BIN" "$ROOT_DIR/packaging/build_macos.py" "${BUILD_ARGS[@]}"
+APP_PATH="$BUILD_DIR/app/$APP_LABEL/SidePulse.app"
 
 chmod 755 "$ROOT_DIR/packaging/scripts/postinstall"
 export COPYFILE_DISABLE=1
