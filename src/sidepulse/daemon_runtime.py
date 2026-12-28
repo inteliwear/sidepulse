@@ -163,7 +163,6 @@ class DaemonRuntime:
             log_runtime(f'device notifications unavailable: {exc}')
         from .update import DailyUpdateCheck
         self.app_updates = DailyUpdateCheck()
-        self.app_updates.check_if_due()
 
     @property
     def leds_enabled(self):
@@ -177,9 +176,10 @@ class DaemonRuntime:
     def battery_preview_until(self, value):
         self.service.battery_preview_until = value
     def poll(self):
-        if self.app_updates:
-            self.app_updates.check_if_due()
+        # The first poll also handles startup, after reading the saved preference.
         self.settings = load_settings()
+        if self.app_updates and self.settings.check_app_updates:
+            self.app_updates.check_if_due()
         self.last_snapshot = self.service.monitor.snapshot()
         now = time.monotonic()
         battery = None
@@ -272,6 +272,9 @@ class DaemonRuntime:
             save_settings(self.settings)
 
     def snapshot(self):
+        app_update = dict(self.app_updates.state) if self.app_updates else {}
+        if self.settings and not self.settings.check_app_updates:
+            app_update = {'status': 'disabled'}
         return {
             'battery': asdict(self.last_battery_snapshot) if self.last_battery_snapshot else None,
             'battery_error': self.last_battery_error,
@@ -284,7 +287,7 @@ class DaemonRuntime:
             'keep_awake_active': self.keep_awake.process_running(),
             'closed_lid_awake_active': self.closed_lid_awake.active(),
             'battery_safeguard_active': self.battery_sleep_safeguard_active,
-            'app_update': dict(self.app_updates.state) if self.app_updates else {},
+            'app_update': app_update,
         }
     def close(self):
         self.temperatures.close()

@@ -156,3 +156,21 @@ def test_install_refuses_mismatched_package(product, version):
         with pytest.raises(firmware.FirmwareError, match="does not match"):
             install_update(DEVICE, "1.1.0")
         write.assert_not_called()
+
+
+def test_disabled_checks_read_local_version_and_ignore_cached_release(monkeypatch):
+    """Local version discovery stays available across preference changes."""
+    requests = []
+    monkeypatch.setattr(firmware, "read_device", lambda root: DEVICE)
+
+    def releases(targets):
+        requests.append(targets)
+        return {PRO: "1.1.0"}
+
+    monkeypatch.setattr(firmware, "latest_versions", releases)
+    reader = FirmwareStatusReader()
+    assert reader.read((ROOT,), check_updates=False)[ROOT] == FirmwareStatus(device=DEVICE)
+    assert not requests
+    assert reader.read((ROOT,))[ROOT].outdated
+    assert requests == [{PRO}]
+    assert reader.read((ROOT,), check_updates=False)[ROOT] == FirmwareStatus(device=DEVICE)

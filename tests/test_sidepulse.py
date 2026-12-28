@@ -1615,7 +1615,12 @@ class AgentMonitorTests(unittest.TestCase):
             brightness=128,
         )
 
-        target = SimpleNamespace(firmware_status={}, firmware_messages={}, firmware_upgrade_root=None)
+        target = SimpleNamespace(
+            firmware_status={},
+            firmware_messages={},
+            firmware_upgrade_root=None,
+            settings=SimpleNamespace(check_firmware_updates=True),
+        )
         item = status_bar.build_device_menu_item(device, target)
         submenu = item.submenu()
         titles = [
