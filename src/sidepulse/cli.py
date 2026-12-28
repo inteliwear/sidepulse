@@ -137,6 +137,11 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     herdr_commands.add_parser("sync", help="Reconcile agent status when invoked by Herdr.")
     herdr.set_defaults(func=cmd_herdr)
 
+    rex = subparsers.add_parser("rex", help="Read program status from the Rex terminal multiplexer.")
+    rex_commands = rex.add_subparsers(dest="rex_command", required=True)
+    rex_commands.add_parser("watch", help="Forward Rex pane status while this command is running.")
+    rex.set_defaults(func=cmd_rex)
+
     version = subparsers.add_parser("version", help="Print the installed SidePulse version.")
     version.set_defaults(func=cmd_version)
     update = subparsers.add_parser("update", help="Update using the one-command setup installer.")
@@ -176,10 +181,10 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
     agent_selection = setup.add_mutually_exclusive_group()
     agent_selection.add_argument(
         "provider",
-        choices=("all", *AGENT_INTEGRATIONS),
+        choices=("all", *AGENT_INTEGRATIONS, "rex"),
         nargs="?",
         default="all",
-        help="Agent integration to enable. Default: all integrations.",
+        help="Agent integration to enable. Rex is opt-in and not included in all.",
     )
     agent_selection.add_argument(
         "--agent",
@@ -997,6 +1002,8 @@ def launcher_app_label() -> str:
 
 
 def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
+    if args.provider == "rex":
+        return configure_rex(args)
     if getattr(args, "uninstall", False):
         return cmd_uninstall(args)
     providers = selected_hook_providers(args)
@@ -1304,6 +1311,27 @@ def cmd_status_bar(args: argparse.Namespace) -> int:
     return 0
 
 
+def configure_rex(args: argparse.Namespace) -> int:
+    from . import rex
+    from .service_launch import service_is_running
+
+    try:
+        was_enabled = rex.setup_path().exists()
+        rex.configure(uninstall=args.uninstall, dry_run=args.dry_run)
+    except (OSError, ValueError) as exc:
+        print(f"sidepulse setup rex: {exc}", file=sys.stderr)
+        return 1
+
+    action = "disable" if args.uninstall else "enable"
+    if args.dry_run:
+        print(f"Would {action} automatic Rex watching (no menu bar or agent hooks).")
+        return 0
+    print(f"Automatic Rex watching {'disabled' if args.uninstall else 'enabled'}.")
+    if args.uninstall and (not was_enabled or not service_is_running()):
+        return 0
+    return cmd_sidepulse_service(argparse.Namespace(service_command="start"))
+
+
 def configure_herdr(args: argparse.Namespace) -> int:
     from . import herdr
     if args.provider == "all" and not args.agent and not herdr.executable_path():
@@ -1591,6 +1619,19 @@ def cmd_herdr(args: argparse.Namespace) -> int:
         herdr.sync()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"SidePulse Herdr plugin: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_rex(args: argparse.Namespace) -> int:
+    from . import rex
+
+    try:
+        rex.watch()
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"SidePulse Rex watcher: {exc}", file=sys.stderr)
         return 1
     return 0
 

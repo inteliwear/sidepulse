@@ -29,11 +29,13 @@ class SidePulseService:
         from .program_status import ProgramState
         from .program_transport import ProgramServer, ProgramRelay
         from .program_presentation import ProgramMonitor
+        from .rex import RexSupervisor
         from .t3_scanner import T3Scanner
         self.program_state = ProgramState()
         self.program_server = ProgramServer(self.program_state, on_command=self.handle_command)
         self.monitor = ProgramMonitor(self.program_state)
         self.t3code = T3Scanner(self.program_state, self.program_server.path)
+        self.rex = RexSupervisor()
         self.program_relay = ProgramRelay(self.program_state)
         self.receiver_stop: threading.Event | None = None
         self.receiver_thread: threading.Thread | None = None
@@ -97,6 +99,10 @@ class SidePulseService:
                 except OSError as exc:
                     print(f"sidepulse service: T3 Code scanner failed: {exc}", file=sys.stderr)
                 try:
+                    self.rex.sync()
+                except OSError as exc:
+                    print(f"sidepulse service: Rex watcher failed: {exc}", file=sys.stderr)
+                try:
                     self.sync_outputs()
                 except Exception as exc:
                     print(f"sidepulse service: output update failed: {exc}", file=sys.stderr)
@@ -104,6 +110,7 @@ class SidePulseService:
         finally:
             self.stop_event.set()
             try:
+                self.rex.close()
                 self.t3code.close()
                 self.stop_receiver()
                 self.program_server.stop()

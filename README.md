@@ -567,6 +567,28 @@ status updates; the wrapper does not infer status from screen text.
 
 The hook adapter, CLI decoder, or terminal wrapper translates input into JSON; the daemon holds the state, drives physical LEDs, and handles remote delivery. Individual status updates travel through the existing bridge queues to remote computers and updated iOS/Android apps, which account and render locally. Each session has one current state. The updated bridge keeps the latest queued value per source/session, up to 10 items per key for at most 300 seconds, with a 2048-byte request/recovery limit. Senders cap `msg` at 1,024 UTF-8 bytes and shorten it further if needed to fit. See the [protocol and quickstart](docs/protocol/program-status.md), [design plan](docs/design/osc7501-integration-plan.md), and [test strategy](docs/testing/osc7501-testing.md).
 
+### Rex
+
+To automatically use native status from Pi and other OSC 7501 programs in Rex:
+
+```sh
+sidepulse setup rex
+```
+
+This opts in and starts or restarts the existing SidePulse service. The service
+keeps one watcher connected to the default local Rex server and retries if it
+is unavailable, without starting Rex. No additional login item, menu-bar app, or
+agent hooks are installed. Disable it with `sidepulse setup rex --uninstall`.
+Changing the setting via setup restarts a running service and resets its
+in-memory session list.
+
+The watcher tracks one status per Rex terminal, clears it when Rex removes the
+status or closes the pane, and does not forward titles or messages. To try it
+without opting in, run `sidepulse rex watch` in a terminal while the SidePulse
+service is running. Don't run the foreground watcher and automatic watcher
+at the same time, or also use `sidepulse wrap pi` or the Pi extension for the
+same panes.
+
 ### Herdr
 
 The bundled plugin supports macOS and Linux with Herdr 0.9.3 or newer.
