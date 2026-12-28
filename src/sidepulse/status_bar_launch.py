@@ -274,8 +274,11 @@ def restart_launch_agent(plist_path: Path) -> None:
         ["launchctl", "bootstrap", launch_domain(), str(plist_path)],
         check=True,
     )
+    # Loading the agent starts it. Start it only if that did not: killing the
+    # process launchd has just started makes launchd wait ten seconds before
+    # it starts the agent again.
     subprocess.run(
-        ["launchctl", "kickstart", "-k", f"{launch_domain()}/{LAUNCH_AGENT_LABEL}"],
+        ["launchctl", "kickstart", f"{launch_domain()}/{LAUNCH_AGENT_LABEL}"],
         check=False,
     )
 
