@@ -184,12 +184,6 @@ def install_launch_agent(
     data = plistlib.dumps(plist, sort_keys=False)
     existing = target.read_bytes() if target.exists() else None
     changed = existing != data
-    if plist_path is None and not getattr(sys, "frozen", False):
-        # A self-contained app is itself what the user opens.
-        try:
-            install_launcher_app(python_executable=python_executable)
-        except OSError:
-            pass
 
     target.parent.mkdir(parents=True, exist_ok=True)
     default_state_dir().mkdir(parents=True, exist_ok=True)

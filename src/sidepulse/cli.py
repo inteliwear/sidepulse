@@ -216,6 +216,11 @@ def build_sidepulse_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not install or start the status-bar app.",
     )
+    setup.add_argument(
+        "--no-app",
+        action="store_true",
+        help="Do not put SidePulse.app in ~/Applications; remove the one setup installed.",
+    )
     setup.add_argument("--uninstall", action="store_true", help="Remove the selected provider hooks.")
     setup.set_defaults(func=cmd_sidepulse_setup)
 
@@ -985,6 +990,12 @@ def cmd_sidepulse_sdejectguard_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def launcher_app_label() -> str:
+    from .status_bar_launch import launcher_app_path
+
+    return str(launcher_app_path())
+
+
 def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
     if getattr(args, "uninstall", False):
         return cmd_uninstall(args)
@@ -996,6 +1007,15 @@ def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
             print(f"sidepulse: {exc}", file=sys.stderr)
             return 1
         print_install_results(results, dry_run=args.dry_run)
+
+    from .shell_path import ensure_command_on_path
+
+    profile = ensure_command_on_path(dry_run=args.dry_run)
+    if profile is not None:
+        action = "would add sidepulse to PATH in" if args.dry_run else "added sidepulse to PATH in"
+        print(f"command: {action} {profile}")
+        if not args.dry_run:
+            print("  open a new terminal to run sidepulse directly")
 
     from .service_launch import install_service
 
@@ -1035,6 +1055,26 @@ def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
             print(f"{SD_EJECT_GUARD_DISPLAY_NAME}: {exc}", file=sys.stderr)
             return 1
         print_sd_eject_guard_result(guard_result)
+
+    # The app opens the status-bar menu, so it goes with the indicator.
+    from .shell_path import is_installed_copy
+
+    wants_app = not args.no_app and not args.no_status_bar
+    if not is_installed_copy():
+        pass  # A development checkout or self-contained app does not manage it.
+    elif args.dry_run:
+        print(f"app: would {'install' if wants_app else 'remove'} {launcher_app_label()}")
+    else:
+        from .status_bar_launch import install_launcher_app, uninstall_launcher_app
+
+        try:
+            if wants_app:
+                install_launcher_app()
+                print(f"app: installed {launcher_app_label()}")
+            elif uninstall_launcher_app():
+                print(f"app: removed {launcher_app_label()}")
+        except OSError as exc:
+            print(f"app: not installed ({exc})", file=sys.stderr)
 
     if args.no_status_bar:
         return herdr_result

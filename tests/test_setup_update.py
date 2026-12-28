@@ -312,7 +312,7 @@ print(settings)
             *([b'\x1b[A'] * 5), b' ',  # From Install to Junie.
             b'\x1bOB', *([b'\x1b[B'] * 5), b' ',  # Wrap to SD eject prevention.
             b'\r\x1b[B', b' ',  # Enter on a checkbox does not install. Skip the status-bar indicator.
-            b'\x1b[B', b'\x1b[B', b' ', b'\x1b[B', b' ',  # Claude Code and Grok.
+            b'\x1b[B', b'\x1b[B', b'\x1b[B', b' ', b'\x1b[B', b' ',  # Pass the app; Claude Code and Grok.
             b'\x1b[B', b' ', b' ', b'\x1b[B',  # Recheck Cursor and pass Junie.
             *([b'\x1b[B', b' '] * 4), b'\x1b[B', b'\r',  # Skip Antigravity, plugins, and T3 Code.
             install_keys=b'\x1b[C',
@@ -327,6 +327,7 @@ print(settings)
             'macOS integrations',
             '[x] SD card ejection prevention (system-wide, important for deep sleep)',
             '[x] Status-bar indicator',
+            '[x] SidePulse app in Applications (open from Spotlight or the Dock)',
             'Agent hooks',
             '[x] Codex',
             '[x] Claude Code',

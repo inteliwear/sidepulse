@@ -29,14 +29,14 @@ PLATFORM=$(uname -s)
 hook_agents='codex claude grok cursor junie antigravity opencode'
 default_agents="$hook_agents t3code"
 AGENTS="$hook_agents herdr t3code"
-MAC_COMPONENTS='sd-eject-guard status-bar'
+MAC_COMPONENTS='sd-eject-guard status-bar app'
 if [ -n "${HERDR_BIN_PATH:-}" ] || command -v herdr >/dev/null 2>&1 ||
     [ -x "$HOME/.local/bin/herdr" ] || [ -x /opt/homebrew/bin/herdr ] || [ -x /usr/local/bin/herdr ]; then
     default_agents=$AGENTS
 fi
 selected_components=" $default_agents "
 if [ "$PLATFORM" = Darwin ]; then
-    selected_components="${selected_components}status-bar "
+    selected_components="${selected_components}status-bar app "
     if [ "$SELECT_EJECT_GUARD" -eq 1 ]; then
         selected_components="${selected_components}sd-eject-guard "
     fi
@@ -107,6 +107,7 @@ draw_group() {
             herdr) label='Herdr' ;;
             t3code) label='T3 Code' ;;
             status-bar) label='Status-bar indicator' ;;
+            app) label='SidePulse app in Applications (open from Spotlight or the Dock)' ;;
         esac
         prefix="  $pointer [$checked]"
         printf '%s%.*s%s' "$checkbox_color" "$menu_width" "$prefix" "$menu_reset"
@@ -483,8 +484,11 @@ if [ "$PLATFORM" = Darwin ]; then
     if ! component_selected status-bar; then
         set -- "$@" --no-status-bar
     fi
+    if ! component_selected app; then
+        set -- "$@" --no-app
+    fi
 fi
-"$VENV/bin/sidepulse" "$@"
+SIDEPULSE_BIN_DIR="$BIN_DIR" "$VENV/bin/sidepulse" "$@"
 if [ "$STATUS_BAR_STOPPED" -eq 1 ] && ! component_selected status-bar; then
     resume_status_bar
 fi
@@ -494,5 +498,5 @@ printf '\nSidePulse is installed.\n' >&3
 printf 'Command: %s\n' "$BIN_DIR/sidepulse" >&3
 case ":${PATH:-}:" in
     *":$BIN_DIR:"*) ;;
-    *) printf 'Add %s to PATH to run sidepulse directly.\n' "$BIN_DIR" >&3 ;;
+    *) printf 'Open a new terminal to run sidepulse directly: %s is on your shell PATH.\n' "$BIN_DIR" >&3 ;;
 esac

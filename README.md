@@ -836,8 +836,11 @@ ln -sf "$(python3 -m site --user-base)/bin/sidepulse" ~/.local/bin/sidepulse
 
 ### macOS app icon
 
-Setup and updates place a small `SidePulse.app` in `~/Applications` whenever the
-status-bar indicator is installed. Opening it from Spotlight, Finder or the Dock
+Setup and updates place a small `SidePulse.app` in `~/Applications`. It is a
+preselected item in the installer's menu, goes with the status-bar indicator,
+and can be skipped or removed with `sidepulse setup --no-app`. Setup also adds
+the `sidepulse` command's directory to your shell profile when it is not on
+`PATH`. Opening the app from Spotlight, Finder or the Dock
 starts the background service and the status-bar indicator if they are stopped,
 then opens the menu-bar menu (or Settings when the menu-bar icon is hidden). It
 contains only an icon and a script that runs `sidepulse menu`; another app
