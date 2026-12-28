@@ -1065,10 +1065,13 @@ def cmd_sidepulse_setup(args: argparse.Namespace) -> int:
     elif args.dry_run:
         print(f"app: would {'install' if wants_app else 'remove'} {launcher_app_label()}")
     else:
-        from .status_bar_launch import install_launcher_app, uninstall_launcher_app
+        from .status_bar_launch import install_launcher_app, other_app_in_the_way, uninstall_launcher_app
 
         try:
-            if wants_app:
+            if wants_app and other_app_in_the_way():
+                print(f"app: not installed; a different app is already at {launcher_app_label()}")
+                print("  move it to the Trash and run sidepulse setup again")
+            elif wants_app:
                 install_launcher_app()
                 print(f"app: installed {launcher_app_label()}")
             elif uninstall_launcher_app():

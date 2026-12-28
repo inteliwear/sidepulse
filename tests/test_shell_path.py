@@ -85,6 +85,14 @@ def test_setup_installs_the_app_unless_deselected(install, monkeypatch, capsys):
     assert app.exists()
     assert cli.sidepulse_main([*base, "--no-app"]) == 0
     assert not app.exists()
+    # Another app at that path, such as a self-contained build, is reported and kept.
+    (app / "Contents").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(b"not a launcher")
+    capsys.readouterr()
+    assert cli.sidepulse_main(base) == 0
+    assert "app: not installed; a different app is already at" in capsys.readouterr().out
+    assert not (app / "Contents/MacOS").exists()
+    __import__("shutil").rmtree(app)
     # A development checkout leaves the user's app alone.
     assert cli.sidepulse_main(base) == 0
     monkeypatch.setattr(sys, "prefix", str(install / "checkout"))

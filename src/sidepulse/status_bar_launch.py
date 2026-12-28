@@ -68,13 +68,8 @@ def install_launcher_app(
     app = app_path or launcher_app_path()
     contents = app / "Contents"
     info_path = contents / "Info.plist"
-    if app.exists():
-        try:
-            existing_id = plistlib.loads(info_path.read_bytes()).get("CFBundleIdentifier")
-        except Exception:
-            existing_id = None
-        if existing_id != LAUNCHER_APP_ID:
-            return False
+    if other_app_in_the_way(app):
+        return False
     from importlib import resources
 
     from . import __version__
@@ -107,6 +102,17 @@ def install_launcher_app(
     if changed:
         os.utime(app)  # Finder and Spotlight notice the new icon and version.
     return changed
+
+
+def other_app_in_the_way(app_path: Path | None = None) -> bool:
+    """Whether something other than this launcher already sits at the app's path."""
+    app = app_path or launcher_app_path()
+    if not app.exists():
+        return False
+    try:
+        return plistlib.loads((app / "Contents" / "Info.plist").read_bytes()).get("CFBundleIdentifier") != LAUNCHER_APP_ID
+    except Exception:
+        return True
 
 
 def uninstall_launcher_app(app_path: Path | None = None) -> bool:
