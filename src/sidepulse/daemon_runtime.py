@@ -14,7 +14,7 @@ from .device_writer import discover_devices, device_write_lock
 from .keep_awake import KeepAwakeController
 from .lid_sleep import (ClosedLidAwakeController, MacSleepSnapshot, external_display_is_active,
     read_lid_closed, read_mac_sleep_snapshot, run_pmset_displaysleepnow,
-    sleep_helper_installed)
+    run_pmset_sleepnow, sleep_helper_installed)
 from .models import AgentMode
 from .temperature import TemperatureReader
 from .settings import (load_settings, SLEEP_PREVENTION_ALWAYS, SLEEP_PREVENTION_AGENTS,
@@ -86,6 +86,26 @@ def closed_lid_display_sleep_should_request(
         lid_closed is True
         and external_display_active is False
         and system_sleep_disabled
+    )
+
+
+def closed_lid_system_sleep_should_request(
+    *,
+    lid_closed: bool | None,
+    external_display_active: bool | None,
+    was_requested: bool,
+    is_requested: bool,
+) -> bool:
+    """Sleep a closed Mac when SidePulse stops asking it to stay awake.
+
+    macOS starts clamshell sleep on the lid-close event. That event has
+    already passed while agents worked, so nothing else would sleep the Mac.
+    """
+    return (
+        was_requested
+        and not is_requested
+        and lid_closed is True
+        and external_display_active is False
     )
 
 
@@ -465,10 +485,22 @@ class DaemonRuntime:
         policy = self.settings.sleep_prevention_policy
         if self.battery_sleep_safeguard_active or clamshell_eligible:
             policy = SLEEP_PREVENTION_NEVER
+        was_requested = self.closed_lid_awake.last_requested
         self.closed_lid_awake.update(
             policy,
             agents_active=self.agent_awake_requested if agents_active is None else agents_active,
         )
+        if closed_lid_system_sleep_should_request(
+            lid_closed=getattr(self, "last_lid_closed", None),
+            external_display_active=external_display_active,
+            was_requested=was_requested,
+            is_requested=self.closed_lid_awake.last_requested,
+        ):
+            try:
+                run_pmset_sleepnow()
+                log_runtime("closed_lid_sleep=requested")
+            except Exception as exc:
+                log_runtime(f"closed_lid_sleep error: {exc}")
         is_active = self.closed_lid_awake.active()
         if was_active != is_active:
             log_runtime(

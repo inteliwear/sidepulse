@@ -21,6 +21,16 @@ be put to sleep by SidePulse.
   which prevent or wake display sleep.
 - **No external display, no active agents** — release the SidePulse
   `disablesleep` override and allow macOS to sleep normally.
+- **No external display, lid already closed when the awake request ends** —
+  after releasing the override, issue `pmset sleepnow` once. macOS starts
+  clamshell sleep on the lid-close event, and that event passed while the
+  override was armed; clearing `disablesleep` afterwards does not replay it.
+  Any idle-sleep assertion held by another app would then keep the closed Mac
+  awake until the battery is empty. The request is tied to the transition from
+  "awake requested" to "not requested" (agents finished and the grace period
+  ended, or the low-battery safeguard took over), so a Mac that wakes later
+  with the lid closed is not put back to sleep by SidePulse. It is never sent
+  with the lid open, or when an external display is active or unknown.
 
 `pmset displaysleepnow` is intentionally used only when no external display is
 active: it is a global display-sleep request and cannot target only the
@@ -52,6 +62,9 @@ flowchart TD
     F -- Yes --> H[disablesleep = 1]
     H --> I[displaysleepnow]
     I --> J[Agents run; built-in display sleeps]
+
+    J --> M{Awake request ends, lid still closed?}
+    M -- Yes --> N[disablesleep = 0, then sleepnow]
 
     E --> K[Lid, display, power, or agent state changes]
     J --> K

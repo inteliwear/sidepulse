@@ -22,6 +22,7 @@ IOREG_CLAMSHELL_COMMAND = ("/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState",
 IOREG_SLEEP_DISABLED_COMMAND = ("/usr/sbin/ioreg", "-r", "-k", "SleepDisabled", "-d", "4")
 PMSET_ASSERTIONS_COMMAND = ("/usr/bin/pmset", "-g", "assertions")
 PMSET_DISPLAY_SLEEP_NOW_COMMAND = ("/usr/bin/pmset", "displaysleepnow")
+PMSET_SLEEP_NOW_COMMAND = ("/usr/bin/pmset", "sleepnow")
 SUDO_PMSET_DISABLE_SLEEP_COMMAND = (
     "/usr/bin/sudo",
     "-n",
@@ -50,6 +51,10 @@ class SleepHelperRequiredError(RuntimeError):
 
 
 class DisplaySleepRequestError(RuntimeError):
+    pass
+
+
+class SystemSleepRequestError(RuntimeError):
     pass
 
 
@@ -257,6 +262,26 @@ def run_pmset_displaysleepnow(
     if detail:
         detail = f" ({detail.splitlines()[0]})"
     raise DisplaySleepRequestError(f"pmset displaysleepnow failed{detail}")
+
+
+def run_pmset_sleepnow(
+    *,
+    runner: CommandRunner = subprocess.run,
+) -> None:
+    """Ask macOS for the normal system sleep it postponed; needs no privileges."""
+    result = runner(
+        list(PMSET_SLEEP_NOW_COMMAND),
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode == 0:
+        return
+    detail = (result.stderr or result.stdout or "").strip()
+    if detail:
+        detail = f" ({detail.splitlines()[0]})"
+    raise SystemSleepRequestError(f"pmset sleepnow failed{detail}")
 
 
 def run_privileged_pmset_disablesleep(
