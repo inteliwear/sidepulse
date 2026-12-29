@@ -368,9 +368,10 @@ class Reporter {
 }
 
 // OpenCode loads a plugin once per open project, and every copy receives
-// every event, so copies share one state and report each event once. When the
-// plugin file changes, OpenCode loads the new module before it unloads the old
-// copies: the newest module takes over and older copies go quiet.
+// every event. Copies share one state and a seen set, so each event is
+// reported once. A newer module replaces the shared handler, and every live
+// subscription keeps feeding it. Silencing older copies would drop events
+// after the newest project unloads.
 const MAX_SEEN_EVENTS = 1000
 const MODULE = {}
 type Shared = {
@@ -423,7 +424,7 @@ export default {
     const controller = new AbortController()
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: EVENT_TYPES, signal: controller.signal })) {
-        if (shared.module !== MODULE || shared.seen.has(event.id)) continue
+        if (shared.seen.has(event.id)) continue
         shared.seen.add(event.id)
         if (shared.seen.size > MAX_SEEN_EVENTS) shared.seen.delete(shared.seen.values().next().value!)
         // One queue for all copies keeps events in the order they arrived.

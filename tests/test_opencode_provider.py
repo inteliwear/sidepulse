@@ -336,6 +336,19 @@ class OpenCodePluginTests(unittest.TestCase):
         arrivals = list(dict.fromkeys(report["request_id"] for report in reports))
         self.assertEqual(arrivals, ["opencode-e1", "opencode-e2", "opencode-e3"])
 
+    def test_a_remaining_copy_reports_after_a_newer_copy_unloads(self) -> None:
+        node = node_with_type_stripping()
+        assert node is not None
+        script = Path(__file__).with_name("opencode_plugin_unload.mjs")
+        result = subprocess.run(
+            [*node, str(script), str(PLUGIN)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_each_event_is_reported_once_when_several_copies_load(self) -> None:
         reports, _ = run_plugin(self.sessions, [
             event("e1", "session.execution.started", sessionID="ses_a"),
