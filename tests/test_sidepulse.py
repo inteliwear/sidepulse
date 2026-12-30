@@ -5939,6 +5939,70 @@ class AgentMonitorTests(unittest.TestCase):
                 "brightness 128\n#123456",
             )
 
+    def test_save_settings_updates_existing_custom_agent_animation_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            settings = AgentMonitorSettings()
+            animation_id = custom_agent_animation_id(
+                "Working",
+                settings.custom_agent_animations,
+            )
+            settings = settings.with_custom_agent_animation(
+                animation_id,
+                name="Working",
+                program="off\n#00E5FF 500ms pulse\nrepeat",
+            ).with_agent_animation(AgentMode.WORKING, animation_id)
+            save_settings(settings, settings_path)
+
+            rainbow_program = "off\n#FF0000 300ms\n#00FF00 300ms\n#0000FF 300ms\nrepeat"
+            updated = settings.with_custom_agent_animation(
+                animation_id,
+                name="Working Rainbow",
+                program=rainbow_program,
+            )
+            save_settings(updated, settings_path)
+
+            reloaded = load_settings(settings_path)
+            self.assertEqual(
+                reloaded.custom_agent_animations[animation_id].name,
+                "Working Rainbow",
+            )
+            for mode in AGENT_ANIMATION_WORKING_MODES:
+                self.assertEqual(
+                    reloaded.agent_animation(mode).custom_program,
+                    rainbow_program,
+                )
+            animation_file = (
+                settings_path.parent
+                / "animations"
+                / reloaded.custom_agent_animations[animation_id].file_name
+            )
+            self.assertEqual(animation_file.read_text(), rainbow_program + "\n")
+
+            # Editing an animation with a non-default .LED file name updates that file in place.
+            saved_json = json.loads(settings_path.read_text())
+            saved_json["custom_agent_animations"][animation_id]["file"] = "custom-name.LED"
+            settings_path.write_text(json.dumps(saved_json))
+            (settings_path.parent / "animations" / "custom-name.LED").write_text(
+                "#00E5FF\n"
+            )
+            from_disk = load_settings(settings_path)
+            edited = from_disk.with_custom_agent_animation(
+                animation_id,
+                name="Working Rainbow 2",
+                program="#FF00FF 400ms pulse\nrepeat",
+            )
+            save_settings(edited, settings_path)
+            reloaded_again = load_settings(settings_path)
+            self.assertEqual(
+                reloaded_again.custom_agent_animations[animation_id].file_name,
+                "custom-name.LED",
+            )
+            self.assertEqual(
+                reloaded_again.agent_animation(AgentMode.WORKING).custom_program,
+                "#FF00FF 400ms pulse\nrepeat",
+            )
+
     def test_agent_animation_catalog_is_shared_by_every_state(self) -> None:
         settings = AgentMonitorSettings()
         animation_id = custom_agent_animation_id(
