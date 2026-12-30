@@ -124,6 +124,7 @@ from .install import (
     configure_chatgpt_cloud_monitoring,
     configure_t3code_monitoring,
     configure_antigravity_hooks,
+    configure_devin_hooks,
     install_claude_hooks,
     install_codex_hooks,
     install_cursor_hooks,
@@ -164,6 +165,7 @@ from .models import AgentMode, AgentStatus, MODE_LABELS, REMOTE_HERDR_ORIGIN, pr
 from .providers import (
     ProviderConfig,
     detect_antigravity_config,
+    detect_devin_config,
     detect_claude_config,
     detect_codex_config,
     detect_cursor_config,
@@ -413,7 +415,7 @@ SIDEPULSE_NOTCH_FEATURE_ENABLED = True
 STATUS_BAR_MAX_LINES_PER_SOURCE = 500
 SETTINGS_WINDOW_WIDTH = 680
 SETTINGS_WINDOW_HEIGHT = 560
-SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 152
+SETTINGS_AGENTS_WINDOW_HEIGHT = SETTINGS_WINDOW_HEIGHT + 178
 SETTINGS_ANIMATIONS_WINDOW_WIDTH = 720
 SETTINGS_ANIMATIONS_WINDOW_HEIGHT = 500
 SETTINGS_TAB_Y = 44
@@ -1055,6 +1057,14 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def uninstallAntigravityHooks_(self, _sender):
         self.update_hooks("antigravity", install=False)
+
+    @objc.IBAction
+    def installDevinHooks_(self, _sender):
+        self.update_hooks("devin", install=True)
+
+    @objc.IBAction
+    def uninstallDevinHooks_(self, _sender):
+        self.update_hooks("devin", install=False)
 
     @objc.IBAction
     def installJunieHooks_(self, _sender):
@@ -1814,6 +1824,10 @@ class StatusBarController(NSObject):
             self.settings_fields.get("antigravity_hook_status"),
             hook_status_text(detect_antigravity_config()),
         )
+        set_field_value(
+            self.settings_fields.get("devin_hook_status"),
+            hook_status_text(detect_devin_config()),
+        )
         junie = detect_junie_config()
         opencode = detect_opencode_config()
         self.refresh_t3_monitoring()
@@ -2053,6 +2067,8 @@ class StatusBarController(NSObject):
                 result = uninstall_cursor_hooks()
             elif provider == "antigravity":
                 result = configure_antigravity_hooks(uninstall=not install)
+            elif provider == "devin":
+                result = configure_devin_hooks(uninstall=not install)
             elif provider == "junie" and install:
                 result = install_junie_hooks()
             elif provider == "junie":
@@ -2074,7 +2090,7 @@ class StatusBarController(NSObject):
             if result.changed:
                 message += " Restart OpenCode to apply the change."
         else:
-            message = f"{provider.title()} hooks {action}."
+            message = f"{provider.title()} hooks {result.note or action}."
         if provider == "codex" and install and result.changed:
             message += " Restart Codex to activate them in new sessions."
         self.set_settings_message(message)
@@ -4564,6 +4580,9 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     antigravity_status = add_hook_row(
         "Antigravity", "installAntigravityHooks:", "uninstallAntigravityHooks:"
     )
+    devin_status = add_hook_row(
+        "Devin", "installDevinHooks:", "uninstallDevinHooks:"
+    )
     chatgpt_cloud_status = add_hook_row(
         "ChatGPT", "enableChatGptCloudMonitoring:", "disableChatGptCloudMonitoring:",
         install_title="Enable", uninstall_title="Disable",
@@ -4845,6 +4864,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "grok_hook_status": grok_status,
         "cursor_hook_status": cursor_status,
         "antigravity_hook_status": antigravity_status,
+        "devin_hook_status": devin_status,
         "junie_hook_status": junie_status,
         "opencode_hook_status": opencode_status,
         "herdr_hook_status": herdr_status,
@@ -6209,6 +6229,7 @@ _BUILTIN_PROVIDER_BADGES = {
     "cursor": ("CU", (0.23, 0.27, 0.34)),
     "junie": ("J", (0.36, 0.24, 0.70)),
     "opencode": ("OC", (0.18, 0.36, 0.58)),
+    "devin": ("D", (0.10, 0.44, 0.52)),
 }
 
 
