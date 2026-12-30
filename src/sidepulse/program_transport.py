@@ -13,6 +13,7 @@ import urllib.error
 import errno
 from pathlib import Path
 
+from .models import RELAY_ORIGIN_PREFIX
 from .program_status import MAX_BYTES, MAX_BRIDGE_MESSAGE_BYTES, ProgramState, StatusError, bridge_update, encoded, phone_update
 from .providers import default_state_dir, candidate_state_dirs
 
@@ -279,7 +280,7 @@ def endpoint(server: str, channel: str) -> str:
 
 
 def sender_identity(server: str, channel: str) -> str:
-    return 'relay-' + hashlib.sha256(endpoint(server, channel).encode()).hexdigest()[:16]
+    return RELAY_ORIGIN_PREFIX + hashlib.sha256(endpoint(server, channel).encode()).hexdigest()[:16]
 
 
 class UndeliverableStatus(StatusError):

@@ -8,6 +8,13 @@ be put to sleep by SidePulse.
 
 ## Policy
 
+When Keep Awake is set to `agents` (`When Agents Work`), the awake request is
+active whenever any non-stale session is working (`working`, `tool_running`,
+or `long_task_progress`) even if another session is blocked or waiting, whenever
+any non-stale guest relay session is active (not finished, bounded by
+`session_timeout_seconds`), or whenever any configured external hold source is
+active, plus the configured idle grace period once those signals end.
+
 - **Clamshell eligible** — the lid is closed, an external display is in use,
   the Mac has power, and its input accessories have been approved by macOS.
   Let macOS run clamshell mode. SidePulse keeps its normal `caffeinate -ims`
