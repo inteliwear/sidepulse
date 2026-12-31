@@ -58,6 +58,59 @@ def test_writable_and_dry_run_do_not_probe(volume):
         probe.assert_not_called()
 
 
+def test_write_text_synced_overwrites_existing_file_in_place(volume):
+    target = volume / "LEDS.LED"
+    initial_inode = target.stat().st_ino
+    modes = []
+    real_open = Path.open
+
+    def tracking_open(self, mode="r", *args, **kwargs):
+        if self == target and mode != "r":
+            modes.append(mode)
+        return real_open(self, mode, *args, **kwargs)
+
+    with patch.object(Path, "open", tracking_open):
+        writer.write_text_synced(target, "#00ff66 100ms\n#000000 100ms\n")
+        assert target.read_text() == "#00ff66 100ms\n#000000 100ms\n"
+        writer.write_text_synced(target, "off")
+        assert target.read_text() == "off"
+
+    assert modes == ["r+", "r+"]
+    assert target.stat().st_ino == initial_inode
+
+
+def test_write_text_synced_creates_new_file_with_write_mode(tmp_path):
+    target = tmp_path / "LEDS.LED"
+    modes = []
+    real_open = Path.open
+
+    def tracking_open(self, mode="r", *args, **kwargs):
+        if self == target and mode != "r":
+            modes.append(mode)
+        return real_open(self, mode, *args, **kwargs)
+
+    with patch.object(Path, "open", tracking_open):
+        writer.write_text_synced(target, "off")
+
+    assert modes == ["w"]
+    assert target.read_text() == "off"
+
+
+def test_sync_fd_calls_fsync_and_ignores_unsupported_fullfsync():
+    import sys
+
+    if sys.platform != "darwin":
+        pytest.skip("F_FULLFSYNC is macOS-specific")
+    import fcntl
+
+    with patch.object(os, "fsync") as fsync, \
+         patch.object(fcntl, "fcntl", side_effect=OSError(errno.ENOTSUP, "unsupported")) as fullsync:
+        writer.sync_fd(42)
+
+    fsync.assert_called_once_with(42)
+    fullsync.assert_called_once_with(42, fcntl.F_FULLFSYNC)
+
+
 @pytest.mark.parametrize("model,field,extra", [
     ("Dot", "app_version", ""), ("Pro", "release_version", "firmware_version 1.1.0\n"),
 ])

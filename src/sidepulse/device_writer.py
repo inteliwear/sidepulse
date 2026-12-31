@@ -129,7 +129,14 @@ def write_text_synced(target: Path, text: str) -> None:
 
     is_new = not path_exists(target)
     try:
-        handle = target.open("w", encoding="utf-8", newline="\n")
+        if is_new:
+            handle = target.open("w", encoding="utf-8", newline="\n")
+        else:
+            try:
+                handle = target.open("r+", encoding="utf-8", newline="\n")
+            except FileNotFoundError:
+                is_new = True
+                handle = target.open("w", encoding="utf-8", newline="\n")
     except OSError as exc:
         if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
             raise
@@ -141,6 +148,8 @@ def write_text_synced(target: Path, text: str) -> None:
     with handle:
         handle.write(text)
         handle.flush()
+        if not is_new:
+            handle.truncate()
         sync_fd(handle.fileno())
 
     if is_new:
@@ -152,6 +161,13 @@ def sync_fd(fd: int) -> None:
         os.fsync(fd)
     except OSError:
         pass
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+        except (AttributeError, OSError):
+            pass
 
 
 def sync_directory(directory: Path) -> None:
