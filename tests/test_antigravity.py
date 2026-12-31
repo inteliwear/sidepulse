@@ -153,3 +153,112 @@ def test_keyboard_search_uses_current_title_and_detects_duplicates(tmp_path):
         db.commit()
         assert conversation_search_title("one", path) == ("Renamed", "")
         assert conversation_search_title("absent", path) == ("", "")
+
+
+def _write_summary_db(path, rows):
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT, title TEXT)")
+        db.executemany("INSERT INTO conversation_summaries VALUES (?, ?)", rows)
+        db.commit()
+
+
+def test_session_title_resolves_from_summaries_db_and_supersedes_prompt(tmp_path, monkeypatch, daemon):
+    from pathlib import Path
+    from sidepulse.collector import provider_session_title
+    from sidepulse.program_adapter import hook_report
+    from sidepulse.providers import parse_log_line
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    base = {
+        "conversationId": "session-42",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": "/home/u/.gemini/antigravity/brain/session-42/log",
+    }
+
+    # Missing DB: provider_session_title returns None and hook_report falls back to prompt title.
+    first_line = normalize_payload("PreInvocation", {**base, "lastUserInput": "Initial prompt"})
+    first_record = parse_log_line("antigravity", json.dumps(first_line))
+    assert provider_session_title(first_record) is None
+    first_report = hook_report("antigravity", first_line)
+    assert first_report["context"]["title"] == "Initial prompt"
+    assert first_report["context"]["title_source"] == "prompt"
+    daemon.submit(first_report)
+    (status,) = daemon.statuses()
+    assert status.display_name == "example: Initial prompt (session-)"
+
+    # Unknown session_id in an existing DB still returns None and falls back to prompt title.
+    db_path = tmp_path / ".gemini/antigravity/conversation_summaries.db"
+    _write_summary_db(db_path, [("other-session", "Unrelated title")])
+    assert provider_session_title(first_record) is None
+    unknown_report = hook_report("antigravity", first_line)
+    assert unknown_report["context"]["title"] == "Initial prompt"
+    assert unknown_report["context"]["title_source"] == "prompt"
+
+    # Once Antigravity records a conversation title, it supersedes the prompt title.
+    _write_summary_db(db_path, [("session-42", "Refactor auth flow")])
+    tool_line = normalize_payload("PreToolUse", {**base, "toolCall": {"name": "view_file"}})
+    tool_record = parse_log_line("antigravity", json.dumps(tool_line))
+    assert provider_session_title(tool_record) == "Refactor auth flow"
+    tool_report = hook_report("antigravity", tool_line)
+    assert tool_report["context"]["title"] == "Refactor auth flow"
+    assert tool_report["context"]["title_source"] == "session"
+    assert tool_report["status"]["title"] == "Refactor auth flow"
+    daemon.submit(tool_report)
+    (status,) = daemon.statuses()
+    assert status.display_name == "example: Refactor auth flow (session-)"
+    _, forwarded = daemon.pending_events("test-device")[-1]
+    assert forwarded["context"]["title"] == "Refactor auth flow"
+    assert forwarded["context"]["title_source"] == "session"
+
+    # Subsequent user prompts keep using the conversation title rather than lastUserInput.
+    followup_line = normalize_payload("PreInvocation", {**base, "lastUserInput": "Follow-up message"})
+    followup_report = hook_report("antigravity", followup_line)
+    assert followup_report["context"]["title"] == "Refactor auth flow"
+    assert followup_report["context"]["title_source"] == "session"
+    daemon.submit(followup_report)
+    (status,) = daemon.statuses()
+    assert status.display_name == "example: Refactor auth flow (session-)"
+
+
+@pytest.mark.parametrize(("directory", "expected_origin"), [
+    ("antigravity-cli", "Antigravity CLI"),
+    ("antigravity-ide", "Antigravity IDE"),
+])
+def test_session_title_handles_non_default_origins_and_os_errors(tmp_path, monkeypatch, directory, expected_origin):
+    from pathlib import Path
+    from sidepulse import antigravity_opener as opener
+    from sidepulse.collector import provider_session_title
+    from sidepulse.providers import parse_log_line
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    raw = {
+        "conversationId": "session-origin",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": f"/home/u/.gemini/{directory}/brain/session-origin/log",
+    }
+    line = normalize_payload("PreInvocation", {**raw, "lastUserInput": "Prompt fallback"})
+    assert line["agent_origin"] == expected_origin
+    record = parse_log_line("antigravity", json.dumps(line))
+
+    # Falls back to default ~/.gemini/antigravity DB when origin-specific DB is absent.
+    default_db = tmp_path / ".gemini/antigravity/conversation_summaries.db"
+    _write_summary_db(default_db, [("session-origin", "Unified summary title")])
+    assert provider_session_title(record) == "Unified summary title"
+
+    # Prefers the origin-specific DB when present.
+    origin_db = tmp_path / f".gemini/{directory}/conversation_summaries.db"
+    _write_summary_db(origin_db, [("session-origin", f"{expected_origin} title")])
+    assert provider_session_title(record) == f"{expected_origin} title"
+
+    # OSError during DB lookup is handled without raising.
+    def fail_connect(*args, **kwargs):
+        raise OSError("unreadable path")
+
+    monkeypatch.setattr(opener.sqlite3, "connect", fail_connect)
+    assert opener.conversation_search_title("session-origin", origin_db) == ("", "")
+    assert provider_session_title(record) is None
