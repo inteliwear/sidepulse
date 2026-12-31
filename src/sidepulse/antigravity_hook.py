@@ -11,6 +11,9 @@ def normalize_payload(event: str | None, raw: dict[str, Any]) -> dict[str, Any] 
     session = raw.get("conversationId")
     if event not in ANTIGRAVITY_EVENTS or not isinstance(session, str) or not session.strip():
         return None
+    parent = raw.get("parentConversationId")
+    if isinstance(parent, str) and parent.strip():
+        return None
 
     transcript = str(raw.get("transcriptPath", "")).replace("\\", "/")
     data_dir = transcript.rpartition("/brain/")[0].rsplit("/", 1)[-1]

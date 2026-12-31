@@ -153,3 +153,67 @@ def test_keyboard_search_uses_current_title_and_detects_duplicates(tmp_path):
         db.commit()
         assert conversation_search_title("one", path) == ("Renamed", "")
         assert conversation_search_title("absent", path) == ("", "")
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"])
+def test_subagent_events_are_ignored_across_all_hooks(event):
+    raw = {
+        "conversationId": "subagent-1",
+        "parentConversationId": "parent-1",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": "/home/u/.gemini/antigravity/brain/subagent-1/log",
+        "lastUserInput": "Research topic",
+        "toolCall": {"name": "view_file"},
+        "terminationReason": "model_stop",
+        "fullyIdle": True,
+    }
+    assert normalize_payload(event, raw) is None
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"parentConversationId": None},
+    {"parentConversationId": ""},
+    {"parentConversationId": "   \t "},
+])
+def test_parent_events_pass_through_without_parent_conversation_id(extra):
+    raw = {
+        "conversationId": "parent-1",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": "/home/u/.gemini/antigravity/brain/parent-1/log",
+        "lastUserInput": "Ship the fix",
+        **extra,
+    }
+    normalized = normalize_payload("PreInvocation", raw)
+    assert normalized is not None
+    assert normalized["session_id"] == "parent-1"
+    assert normalized["hook_event_name"] == "PreInvocation"
+    assert normalized["prompt"] == "Ship the fix"
+
+
+def test_subagent_hook_log_main_allows_tools_without_logging_or_submitting(tmp_path, monkeypatch, capsys, daemon):
+    log = tmp_path / "events"
+    subagent_base = {
+        "conversationId": "subagent-1",
+        "parentConversationId": "parent-1",
+        "workspacePaths": ["/work/example"],
+        "transcriptPath": "/home/u/.gemini/antigravity/brain/subagent-1/log",
+    }
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        **subagent_base, "toolCall": {"name": "view_file"},
+    })))
+    assert hook_log_main("antigravity", log, event="PreToolUse") == 0
+    assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
+    assert not log.exists()
+    assert daemon.statuses() == ()
+    assert daemon.pending_events("test-device") == []
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        **subagent_base, "terminationReason": "model_stop", "fullyIdle": True,
+    })))
+    assert hook_log_main("antigravity", log, event="Stop") == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert not log.exists()
+    assert daemon.statuses() == ()
+    assert daemon.pending_events("test-device") == []
