@@ -153,3 +153,309 @@ def test_keyboard_search_uses_current_title_and_detects_duplicates(tmp_path):
         db.commit()
         assert conversation_search_title("one", path) == ("Renamed", "")
         assert conversation_search_title("absent", path) == ("", "")
+
+
+def test_open_antigravity_script_switches_via_sidebar_selected_row_and_return_retry():
+    import shutil
+    from sidepulse import antigravity_opener as opener
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available for JS harness")
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+function runScenario(setup) {
+    let now = 1000;
+    const pressed = [];
+    const keys = [];
+    const state = setup({
+        recordPress: (el) => pressed.push(el),
+        recordKey: (ev) => keys.push(ev),
+    });
+
+    const wrapList = (arr) => ({ count: arr.length, objectAtIndex: (i) => arr[i] });
+    const wrapStr = (s) => ({
+        __raw: s,
+        dataUsingEncoding: () => ({ bytes: s }),
+    });
+
+    const $ = Object.assign((v) => wrapStr(v), {
+        kCFBooleanTrue: true,
+        kCGEventFlagMaskCommand: 0x100000,
+        NSUTF16LittleEndianStringEncoding: 10,
+        NSApplicationActivateIgnoringOtherApps: 2,
+        AXUIElementCreateApplication: () => state.app,
+        AXUIElementSetAttributeValue: () => 0,
+        AXUIElementCopyAttributeValue: (el, nameObj, ref) => {
+            const name = nameObj.__raw;
+            if (!el || !(name in el.attrs)) return -25212;
+            const val = typeof el.attrs[name] === "function" ? el.attrs[name]() : el.attrs[name];
+            if (val === undefined || val === null) return -25212;
+            ref[0] = Array.isArray(val) ? wrapList(val) : val;
+            return 0;
+        },
+        AXUIElementPerformAction: (el, actionObj) => {
+            if (actionObj.__raw !== "AXPress") return -1;
+            pressed.push(el);
+            return el.onPress ? el.onPress() : 0;
+        },
+        CFEqual: (a, b) => a === b,
+        CGEventCreateKeyboardEvent: (_src, code, down) => ({ code, down, flags: 0, text: "" }),
+        CGEventSetFlags: (ev, flags) => { ev.flags = flags; },
+        CGEventKeyboardSetUnicodeString: (ev, _len, bytes) => { ev.text = bytes; },
+        CGEventPostToPid: (_pid, ev) => {
+            if (!ev.down) return;
+            keys.push(ev);
+            if (state.onKey) state.onKey(ev);
+        },
+    });
+
+    const ctx = {
+        ObjC: {
+            import: () => {},
+            bindFunction: () => {},
+            castRefToObject: (v) => v,
+            unwrap: (v) => (v && typeof v === "object" && "__raw" in v ? v.__raw : v),
+            deepUnwrap: (v) => v,
+        },
+        $: $,
+        Ref: () => [null],
+        delay: (sec) => {
+            now += Math.round(sec * 1000);
+            if (state.onTick) state.onTick(now);
+        },
+        Date: { now: () => now },
+    };
+
+    vm.runInNewContext(source, ctx, { filename: process.argv[1] });
+    const processObj = {
+        processIdentifier: 42,
+        active: true,
+        activateWithOptions: () => {},
+    };
+    const result = ctx.searchConversation(
+        processObj,
+        state.sessionId,
+        state.title,
+        Boolean(state.duplicate),
+    );
+    return { result, pressed, keys };
+}
+
+const SID = "11111111-2222-3333-4444-555555555555";
+const urlObj = (path) => ({ host: "127.0.0.1", path });
+
+// 1. Direct sidebar AXPress succeeds without opening Cmd+K.
+{
+    let currentPath = "/c/other";
+    const webArea = { attrs: { AXRole: "AXWebArea", AXURL: () => urlObj(currentPath), AXChildren: [] } };
+    const sidebarLink = {
+        attrs: { AXRole: "AXLink", AXURL: urlObj("/c/" + SID), AXDescription: "My Chat", AXChildren: [] },
+        onPress: () => { currentPath = "/c/" + SID; return 0; },
+    };
+    const win = { attrs: { AXRole: "AXWindow", AXChildren: [webArea, sidebarLink] } };
+    const app = { attrs: { AXFocusedWindow: win } };
+
+    const { result, pressed, keys } = runScenario(() => ({ app, sessionId: SID, title: "My Chat" }));
+    assert.strictEqual(result, "");
+    assert.strictEqual(pressed.length, 1);
+    assert.strictEqual(pressed[0], sidebarLink);
+    assert.strictEqual(keys.length, 0);
+}
+
+// 2. Cmd+K matches AXSelected row outside AXFocusedUIElement via child AXStaticText,
+//    skips combobox subtree, and retries Return past FastPick's stale-results suppression.
+{
+    let currentPath = "/c/other";
+    let searchOpen = false;
+    let typed = "";
+    let returns = 0;
+    let resultsLoaded = false;
+
+    const webArea = { attrs: { AXRole: "AXWebArea", AXURL: () => urlObj(currentPath), AXChildren: [] } };
+    const comboText = {
+        attrs: { AXRole: "AXStaticText", AXSelected: true, AXValue: () => typed, AXChildren: [] },
+    };
+    const combo = {
+        attrs: {
+            AXRole: "AXComboBox",
+            AXPlaceholderValue: "Search for conversations",
+            AXValue: () => typed,
+            AXChildren: [comboText],
+        },
+    };
+    const resultText = {
+        attrs: { AXRole: "AXStaticText", AXTitle: "Fix chat switch\n2m ago", AXChildren: [] },
+    };
+    const resultRow = {
+        attrs: { AXRole: "AXGroup", AXSelected: true, AXChildren: [resultText] },
+    };
+    const win = {
+        attrs: {
+            AXRole: "AXWindow",
+            AXChildren: () => {
+                const list = [webArea];
+                if (searchOpen) list.push(combo);
+                if (searchOpen && resultsLoaded) list.push(resultRow);
+                return list;
+            },
+        },
+    };
+    const app = { attrs: { AXFocusedWindow: win, AXFocusedUIElement: () => (searchOpen ? combo : webArea) } };
+
+    const { result, keys } = runScenario(() => ({
+        app,
+        sessionId: SID,
+        title: "Fix chat switch",
+        onKey: (ev) => {
+            if (ev.code === 40 && ev.flags === 0x100000) searchOpen = true;
+            else if (ev.text) typed = ev.text;
+            else if (ev.code === 36) {
+                returns += 1;
+                if (returns >= 3) currentPath = "/c/" + SID;
+            }
+        },
+        onTick: (now) => {
+            if (typed === "Fix chat switch" && now >= 1400) resultsLoaded = true;
+        },
+    }));
+    assert.strictEqual(result, "");
+    assert.strictEqual(returns, 3);
+    assert.strictEqual(keys.filter((k) => k.code === 36).length, 3);
+}
+
+// 3. Combobox child AXStaticText alone never false-matches when no result row exists.
+{
+    let searchOpen = false;
+    let typed = "";
+    const webArea = { attrs: { AXRole: "AXWebArea", AXURL: urlObj("/c/other"), AXChildren: [] } };
+    const comboText = {
+        attrs: { AXRole: "AXStaticText", AXSelected: true, AXValue: () => typed, AXChildren: [] },
+    };
+    const combo = {
+        attrs: {
+            AXRole: "AXComboBox",
+            AXPlaceholderValue: "Search for conversations",
+            AXValue: () => typed,
+            AXChildren: [comboText],
+        },
+    };
+    const win = { attrs: { AXRole: "AXWindow", AXChildren: () => (searchOpen ? [webArea, combo] : [webArea]) } };
+    const app = { attrs: { AXFocusedWindow: win, AXFocusedUIElement: () => (searchOpen ? combo : webArea) } };
+
+    const { result, keys } = runScenario(() => ({
+        app,
+        sessionId: SID,
+        title: "Missing chat",
+        onKey: (ev) => {
+            if (ev.code === 40 && ev.flags === 0x100000) searchOpen = true;
+            else if (ev.text) typed = ev.text;
+        },
+    }));
+    assert.strictEqual(result, "Choose the matching chat in Antigravity\u2019s open search.");
+    assert.strictEqual(keys.filter((k) => k.code === 36).length, 0);
+}
+
+// 4. Direct AXLink inside search results navigates even when duplicate is true.
+{
+    let currentPath = "/c/other";
+    let searchOpen = false;
+    let typed = "";
+    const webArea = { attrs: { AXRole: "AXWebArea", AXURL: () => urlObj(currentPath), AXChildren: [] } };
+    const combo = {
+        attrs: {
+            AXRole: "AXComboBox",
+            AXPlaceholderValue: "Search for conversations",
+            AXValue: () => typed,
+            AXChildren: [],
+        },
+    };
+    const searchLink = {
+        attrs: { AXRole: "AXLink", AXURL: urlObj("/c/" + SID), AXTitle: "Dup title", AXChildren: [] },
+        onPress: () => { currentPath = "/c/" + SID; return 0; },
+    };
+    const win = {
+        attrs: {
+            AXRole: "AXWindow",
+            AXChildren: () => {
+                const list = [webArea];
+                if (searchOpen) list.push(combo);
+                if (typed === "Dup title") list.push(searchLink);
+                return list;
+            },
+        },
+    };
+    const app = { attrs: { AXFocusedWindow: win, AXFocusedUIElement: () => (searchOpen ? combo : webArea) } };
+
+    const { result, pressed, keys } = runScenario(() => ({
+        app,
+        sessionId: SID,
+        title: "Dup title",
+        duplicate: true,
+        onKey: (ev) => {
+            if (ev.code === 40 && ev.flags === 0x100000) searchOpen = true;
+            else if (ev.text) typed = ev.text;
+        },
+    }));
+    assert.strictEqual(result, "");
+    assert.strictEqual(pressed.length, 1);
+    assert.strictEqual(pressed[0], searchLink);
+    assert.strictEqual(keys.filter((k) => k.code === 36).length, 0);
+}
+
+// 5. Return retry stops immediately if search loses focus or value changes.
+{
+    let searchOpen = false;
+    let typed = "";
+    let returns = 0;
+    let focusLost = false;
+    const webArea = { attrs: { AXRole: "AXWebArea", AXURL: urlObj("/c/other"), AXChildren: [] } };
+    const combo = {
+        attrs: {
+            AXRole: "AXComboBox",
+            AXPlaceholderValue: "Search for conversations",
+            AXValue: () => typed,
+            AXChildren: [],
+        },
+    };
+    const resultRow = {
+        attrs: { AXRole: "AXGroup", AXSelected: true, AXDescription: "Focus chat", AXChildren: [] },
+    };
+    const win = {
+        attrs: {
+            AXRole: "AXWindow",
+            AXChildren: () => (searchOpen ? [webArea, combo, resultRow] : [webArea]),
+        },
+    };
+    const app = {
+        attrs: {
+            AXFocusedWindow: win,
+            AXFocusedUIElement: () => (searchOpen && !focusLost ? combo : webArea),
+        },
+    };
+
+    const { result, keys } = runScenario(() => ({
+        app,
+        sessionId: SID,
+        title: "Focus chat",
+        onKey: (ev) => {
+            if (ev.code === 40 && ev.flags === 0x100000) searchOpen = true;
+            else if (ev.text) typed = ev.text;
+            else if (ev.code === 36) {
+                returns += 1;
+                focusLost = true;
+            }
+        },
+    }));
+    assert.strictEqual(result, "Antigravity did not open the selected chat.");
+    assert.strictEqual(returns, 1);
+    assert.strictEqual(keys.filter((k) => k.code === 36).length, 1);
+}
+"""
+    subprocess.run([node, "-e", harness, str(opener.SCRIPT)], check=True, timeout=15)

@@ -23,14 +23,35 @@ function textAttr(element, name) {
     return String(ObjC.unwrap(attribute(element, name)) || "");
 }
 
-function findElement(root, predicate) {
+function findElement(root, predicate, skip) {
     const stack = root ? [root] : [];
     while (stack.length) {
         const element = stack.pop();
+        if (skip && skip(element)) continue;
         if (predicate(element, textAttr(element, "AXRole"))) return element;
         stack.push(...children(element, "AXChildren").reverse());
     }
     return null;
+}
+
+function isInside(ancestor, target) {
+    return Boolean(ancestor && target && findElement(ancestor, el => $.CFEqual(el, target)));
+}
+
+function matchesTitle(label, title) {
+    if (!label) return false;
+    const text = label.trim();
+    const target = title.trim();
+    return Boolean(target) && (text === target || text.startsWith(target + " ") || text.startsWith(target + "\n"));
+}
+
+function elementMatchesTitle(element, title) {
+    for (const attr of ["AXValue", "AXTitle", "AXDescription"]) {
+        if (matchesTitle(textAttr(element, attr), title)) return true;
+    }
+    return Boolean(findElement(element, (el, role) =>
+        role === "AXStaticText" && ["AXValue", "AXTitle", "AXDescription"].some(attr =>
+            matchesTitle(textAttr(el, attr), title))));
 }
 
 function chatPath(element) {
@@ -73,9 +94,12 @@ function searchConversation(process, sessionId, title, duplicate) {
     const path = "/c/" + sessionId;
     const isCurrent = () => findElement(window, (el, role) => role === "AXWebArea" && chatPath(el) === path);
     if (isCurrent()) return "";
-    if (!title) {
-        const link = findElement(window, (el, role) => role === "AXLink" && chatPath(el) === path);
-        title = link && textAttr(link, "AXDescription");
+    const sidebarLink = findElement(window, (el, role) => role === "AXLink" && chatPath(el) === path);
+    if (sidebarLink) {
+        if ($.AXUIElementPerformAction(sidebarLink, $("AXPress")) === 0 && waitFor(isCurrent, 1500)) {
+            return "";
+        }
+        if (!title) title = (textAttr(sidebarLink, "AXDescription") || textAttr(sidebarLink, "AXTitle")).trim();
     }
     const searchBox = () => findElement(window, (el, role) => role === "AXComboBox" &&
         /^Search for conversations/i.test(textAttr(el, "AXPlaceholderValue") || textAttr(el, "AXDescription")));
@@ -94,23 +118,52 @@ function searchConversation(process, sessionId, title, duplicate) {
         const field = searchBox();
         const focus = attribute(app, "AXFocusedUIElement");
         if (!field || !focus) return null;
-        if ($.CFEqual(field, focus) || ObjC.unwrap(attribute(focus, "AXSelected"))) return field;
+        if (isInside(field, focus) || ObjC.unwrap(attribute(focus, "AXSelected"))) return field;
         return null;
     };
+    const selectedMatch = (field) => {
+        const focus = attribute(app, "AXFocusedUIElement");
+        if (focus && !isInside(field, focus) && ObjC.unwrap(attribute(focus, "AXSelected")) &&
+            elementMatchesTitle(focus, title)) {
+            return focus;
+        }
+        return findElement(
+            window,
+            el => Boolean(ObjC.unwrap(attribute(el, "AXSelected"))) && elementMatchesTitle(el, title),
+            el => $.CFEqual(el, field),
+        );
+    };
+    const resultLink = () => findElement(
+        window,
+        (el, role) => role === "AXLink" && chatPath(el) === path && (!sidebarLink || !$.CFEqual(el, sidebarLink)),
+    );
     if (!focusedSearch()) return "Conversation search lost focus.";
     if (textAttr(box, "AXValue")) key(pid, 0, $.kCGEventFlagMaskCommand); // ⌘A
     key(pid, 0, 0, title);
     const ready = waitFor(() => {
         const field = focusedSearch();
-        if (!field || textAttr(field, "AXValue") !== title) return false;
-        const row = attribute(app, "AXFocusedUIElement");
-        if (!row || !ObjC.unwrap(attribute(row, "AXSelected"))) return false;
-        const label = textAttr(row, "AXValue");
-        return label === title || label.startsWith(title + " ");
+        if (!field || textAttr(field, "AXValue") !== title) return null;
+        const link = resultLink();
+        if (link) return { link };
+        const row = selectedMatch(field);
+        return row ? { row } : null;
     }, 3500);
-    if (!ready || duplicate) return "Choose the matching chat in Antigravity’s open search.";
-    key(pid, 36, 0); // Return
-    return waitFor(isCurrent, 3500) ? "" : "Antigravity did not open the selected chat.";
+    if (!ready) return "Choose the matching chat in Antigravity’s open search.";
+    if (ready.link && $.AXUIElementPerformAction(ready.link, $("AXPress")) === 0 && waitFor(isCurrent, 1500)) {
+        return "";
+    }
+    if (duplicate) return "Choose the matching chat in Antigravity’s open search.";
+    // Antigravity's FastPick suppresses Return while async search results are
+    // still marked stale, so retry Return while the exact match remains selected.
+    const deadline = Date.now() + 3500;
+    while (Date.now() < deadline) {
+        if (isCurrent()) return "";
+        const field = focusedSearch();
+        if (!field || textAttr(field, "AXValue") !== title || !selectedMatch(field)) break;
+        key(pid, 36, 0); // Return
+        if (waitFor(isCurrent, 250)) return "";
+    }
+    return isCurrent() || waitFor(isCurrent, 1000) ? "" : "Antigravity did not open the selected chat.";
 }
 
 function openChat(action, sessionId, title, duplicate) {
