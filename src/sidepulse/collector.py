@@ -21,6 +21,7 @@ from .models import (
     parse_datetime,
     provider_label,
 )
+from .antigravity_opener import conversation_search_title
 from .junie_index import junie_session_info, junie_session_project_dir
 from .origin import origin_label_from_payload
 from .providers import detect_log_path, parse_log_line
@@ -1064,12 +1065,40 @@ def project_dir_from_event(record: HookEvent) -> str | None:
     return record.cwd
 
 
+ANTIGRAVITY_ORIGIN_DIRS = {
+    "Antigravity CLI": "antigravity-cli",
+    "Antigravity IDE": "antigravity-ide",
+}
+
+
 def provider_session_title(record: HookEvent) -> str | None:
     if record.provider == "codex":
         return codex_session_title(record.session_id)
     if record.provider == "junie":
         session = junie_session_info(record.session_id)
         return session.title if session else None
+    if record.provider == "antigravity" and record.session_id:
+        origin = record.origin or origin_label_from_payload(record.provider, record.raw)
+        return antigravity_session_title(record.session_id, origin)
+    return None
+
+
+def antigravity_session_title(session_id: str | None, origin: str | None = None) -> str | None:
+    if not session_id:
+        return None
+    databases: list[Path | None] = []
+    origin_dir = ANTIGRAVITY_ORIGIN_DIRS.get(origin or "")
+    if origin_dir:
+        databases.append(Path.home() / ".gemini" / origin_dir / "conversation_summaries.db")
+    databases.append(None)
+    for database in databases:
+        title, _ = (
+            conversation_search_title(session_id)
+            if database is None
+            else conversation_search_title(session_id, database=database)
+        )
+        if title:
+            return truncate_text(title.strip(), 72)
     return None
 
 

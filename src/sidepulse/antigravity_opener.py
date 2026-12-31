@@ -63,7 +63,7 @@ def install_opener(parent: Path | None = None) -> Path:
 def conversation_search_title(session_id: str, database: Path | None = None) -> tuple[str, str]:
     database = database or Path.home() / ".gemini/antigravity/conversation_summaries.db"
     try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
             row = db.execute(
                 "SELECT title FROM conversation_summaries WHERE conversation_id = ?", (session_id,),
             ).fetchone()
@@ -74,7 +74,7 @@ def conversation_search_title(session_id: str, database: Path | None = None) -> 
                     "AND conversation_id != ? LIMIT 1", (title, session_id),
                 ).fetchone()
                 return title, "duplicate" if duplicate else ""
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         pass
     return "", ""
 
