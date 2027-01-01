@@ -420,6 +420,38 @@ class AdvancedAutosaveTests(StatusBarTestCase):
             self.assertEqual(self.target.settings, original)
         self.assertEqual(self.saved, [])
 
+    def test_delete_logs_asks_first_and_empties_only_sidepulse_logs(self):
+        button = next(
+            view for view in self.tabs.tabViewItemAtIndex_(
+                self.tabs.indexOfTabViewItemWithIdentifier_("diagnostics")
+            ).view().subviews()
+            if isinstance(view, NSButton) and str(view.title()) == "Delete Logs…"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            log, other = Path(folder) / "claude.jsonl", Path(folder) / "notes.jsonl"
+            log.write_text("private\n")
+            other.write_text("keep\n")
+            with patch("sidepulse.log_files.log_directories", return_value=(Path(folder),)):
+                with patch.object(sb, "confirm_delete_logs", return_value=False):
+                    button.performClick_(None)
+                self.assertEqual(log.read_text(), "private\n")
+                with patch.object(sb, "confirm_delete_logs", return_value=True):
+                    button.performClick_(None)
+            self.assertEqual(log.read_text(), "")
+            self.assertEqual(other.read_text(), "keep\n")
+        message = self.target.settings_fields["message"].stringValue()
+        self.assertEqual(message, "Deleted 8 B of logs.")
+
+    def test_delete_logs_names_any_it_could_not_delete(self):
+        skipped = Path("/state/claude.jsonl")
+        with (
+            patch.object(sb, "confirm_delete_logs", return_value=True),
+            patch.object(sb, "delete_logs", return_value=(0, [skipped])),
+        ):
+            self.target.deleteLogs_(None)
+        message = self.target.settings_fields["message"].stringValue()
+        self.assertEqual(message, f"Could not delete some logs: {skipped}")
+
 
 class SelectorWiringTests(StatusBarTestCase):
     """Menu and button actions are strings; a rename must not go unnoticed."""

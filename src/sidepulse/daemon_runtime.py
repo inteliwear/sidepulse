@@ -147,6 +147,7 @@ class DaemonRuntime:
         self.devices = []
         self.device_events = None
         self.app_updates = None
+        self.log_cleanup = None
         self.temperatures = TemperatureReader()
         self.view = {}
 
@@ -164,6 +165,8 @@ class DaemonRuntime:
         from .update import DailyUpdateCheck
         self.app_updates = DailyUpdateCheck()
         self.app_updates.check_if_due()
+        from .log_files import LogCleanup
+        self.log_cleanup = LogCleanup()
 
     @property
     def leds_enabled(self):
@@ -179,6 +182,8 @@ class DaemonRuntime:
     def poll(self):
         if self.app_updates:
             self.app_updates.check_if_due()
+        if self.log_cleanup:
+            self.log_cleanup.run_if_due()
         self.settings = load_settings()
         self.last_snapshot = self.service.monitor.snapshot()
         now = time.monotonic()

@@ -199,6 +199,11 @@ HISTORY_TIMEFRAME_12H_SECONDS = 12 * 60 * 60
 HISTORY_TIMEFRAME_24H_SECONDS = 24 * 60 * 60
 HISTORY_TIMEFRAME_48H_SECONDS = 48 * 60 * 60
 DEFAULT_HISTORY_TIMEFRAME_SECONDS = HISTORY_TIMEFRAME_12H_SECONDS
+LOG_RETENTION_KEY = "log_retention_days"
+DEFAULT_LOG_RETENTION_DAYS = 7.0
+# The history chart shows up to 48 hours.
+MIN_LOG_RETENTION_DAYS = 2.0
+MAX_LOG_RETENTION_DAYS = 3650.0
 HISTORY_TIMEFRAME_CHOICES = (
     HISTORY_TIMEFRAME_1H_SECONDS,
     HISTORY_TIMEFRAME_6H_SECONDS,
@@ -1133,7 +1138,8 @@ def save_settings(
                     normalize_animation_file_program(animation.program) + "\n",
                     encoding="utf-8",
                 )
-    target.write_text(json.dumps(settings.to_dict(), indent=2, sort_keys=True) + "\n")
+    data = {**settings.to_dict(), **_saved_log_retention(target)}
+    target.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     return target
 
 
@@ -1566,6 +1572,47 @@ def normalize_history_timeframe(value: object) -> float:
             if abs(candidate - float(choice)) < 0.5:
                 return float(choice)
     return float(DEFAULT_HISTORY_TIMEFRAME_SECONDS)
+
+
+def read_log_retention_days() -> float | None:
+    """How long to keep logs, or None if a settings file can't be read.
+
+    The daemon doesn't see a shell's XDG_CONFIG_HOME, so check both places and keep
+    logs for the longer time. On None, cleanup waits instead of guessing.
+    """
+    found = []
+    for path in dict.fromkeys((default_settings_path(), default_settings_path(Path.home()))):
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if LOG_RETENTION_KEY in data:
+            found.append(normalize_log_retention_days(data[LOG_RETENTION_KEY]))
+    return max(found, default=DEFAULT_LOG_RETENTION_DAYS)
+
+
+def _saved_log_retention(path: Path) -> dict[str, Any]:
+    """Only people edit this one, so a running app must not save over it."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or LOG_RETENTION_KEY not in data:
+        return {}
+    return {LOG_RETENTION_KEY: data[LOG_RETENTION_KEY]}
+
+
+def normalize_log_retention_days(value: object) -> float:
+    """A missing or mistyped value means the default, never "delete everything"."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_LOG_RETENTION_DAYS
+    if not 0 < value < float("inf"):
+        return DEFAULT_LOG_RETENTION_DAYS
+    return float(max(MIN_LOG_RETENTION_DAYS, min(MAX_LOG_RETENTION_DAYS, value)))
 
 
 def normalize_brightness(value: object) -> int:
