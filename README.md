@@ -761,6 +761,12 @@ By default the monitor stores runtime logs under
 `~/.local/state/sidepulse/agent-monitor/`, following the XDG state directory
 convention. Set `XDG_STATE_HOME` to place them somewhere else.
 
+The daemon cleans up these logs when it starts and then every hour. It removes lines
+older than 7 days, and cuts any log over 50 MB to its newest 40 MB. This includes logs
+saved before you updated. To keep them for longer or shorter, set `log_retention_days`
+in `settings.json` (2 days or more). To delete them now, use **Delete Logs…** in
+Settings → Diagnostics. Logs in a custom `--log-dir` folder aren't cleaned up.
+
 Install locally for the `sidepulse` CLI:
 
 ```sh

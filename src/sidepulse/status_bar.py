@@ -160,6 +160,7 @@ from .lid_sleep import (
 from .antigravity_opener import run_antigravity_helper
 from .agent_terminal import AgentTerminal, claude_session_terminal, herdr_client_terminal, junie_session_terminal
 from .junie_index import junie_session_info
+from .log_files import delete_logs
 from .models import AgentMode, AgentStatus, MODE_LABELS, REMOTE_HERDR_ORIGIN, provider_label
 from .providers import (
     ProviderConfig,
@@ -232,6 +233,7 @@ from .settings import (
     AGENT_ANIMATION_SOLID_GREEN,
     AGENT_ANIMATION_BUILT_IN_PROFILE_IDS,
     DEFAULT_HISTORY_TIMEFRAME_SECONDS,
+    DEFAULT_LOG_RETENTION_DAYS,
     DEFAULT_SESSION_TIMEOUT_SECONDS,
     DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT,
     HISTORY_TIMEFRAME_1H_SECONDS,
@@ -267,6 +269,7 @@ from .settings import (
     default_settings_path,
     default_lid_animation,
     load_settings,
+    read_log_retention_days,
     normalize_terminal_app,
     normalize_animation_duration,
     save_settings,
@@ -1853,6 +1856,7 @@ class StatusBarController(NSObject):
             self.settings_fields.get("debug_log_status"),
             debug_log_status_text(),
         )
+        set_field_value(self.settings_fields.get("log_retention"), log_retention_text())
         set_checkbox_state(
             self.settings_buttons.get("codex_transcripts"),
             self.settings.codex_transcripts_enabled,
@@ -2014,6 +2018,19 @@ class StatusBarController(NSObject):
     @objc.IBAction
     def exportDebugHtml_(self, _sender):
         self.export_debug_log("html")
+
+    @objc.IBAction
+    def deleteLogs_(self, _sender):
+        if not confirm_delete_logs():
+            return
+        removed, skipped = delete_logs()
+        self.refresh_settings_window()
+        self.refresh_history_chart()
+        if skipped:
+            names = ", ".join(str(path) for path in skipped)
+            self.set_settings_message(f"Could not delete some logs: {names}")
+        else:
+            self.set_settings_message(f"Deleted {format_byte_count(removed)} of logs.")
 
     @objc.IBAction
     def refreshHistoryChart_(self, _sender):
@@ -3733,6 +3750,23 @@ def confirm_linked_phone_removal(name: str) -> bool:
     return alert.runModal() == NSAlertFirstButtonReturn
 
 
+def confirm_delete_logs() -> bool:
+    alert = NSAlert.alloc().init()
+    alert.setMessageText_("Delete SidePulse’s saved logs?")
+    alert.setInformativeText_(
+        "This deletes the debug log, saved agent events, and status history, and clears the "
+        "History chart. SidePulse may not be able to reopen terminals for current Junie "
+        "sessions until their next event.\n\nYour agents’ own chats aren’t affected. "
+        "This can’t be undone."
+    )
+    delete = alert.addButtonWithTitle_("Delete Logs")
+    if hasattr(delete, "setHasDestructiveAction_"):
+        delete.setHasDestructiveAction_(True)
+    cancel = alert.addButtonWithTitle_("Cancel")
+    cancel.setKeyEquivalent_("\x1b")
+    return alert.runModal() == NSAlertFirstButtonReturn
+
+
 def choose_debug_export_path(format_name: str) -> Path | None:
     extension = "csv" if format_name == "csv" else "html"
     panel = NSSavePanel.savePanel()
@@ -3796,6 +3830,11 @@ def choose_terminal_app() -> Path | None:
     if url is None:
         return None
     return Path(str(url.path()))
+
+
+def log_retention_text() -> str:
+    days = read_log_retention_days() or DEFAULT_LOG_RETENTION_DAYS
+    return f"Logs are kept for up to {days:g} days."
 
 
 def debug_log_status_text() -> str:
@@ -4823,6 +4862,8 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     )
 
     add_label(diagnostics_tab, "Debug Log", 24, 398, 240, 24)
+    add_button(diagnostics_tab, "Delete Logs…", 282, 318, 120, 28, target, "deleteLogs:")
+    log_retention = add_label(diagnostics_tab, "", 414, 318, 206, 22)
     debug_log_status = add_label(diagnostics_tab, "", 32, 360, 588, 22)
     add_button(diagnostics_tab, "Export CSV", 32, 318, 110, 28, target, "exportDebugCsv:")
     add_button(diagnostics_tab, "Export HTML", 152, 318, 120, 28, target, "exportDebugHtml:")
@@ -4854,6 +4895,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
         "t3code_log_directory": t3code_log_directory,
         "t3code_links": t3code_links,
         "debug_log_status": debug_log_status,
+        "log_retention": log_retention,
         "codex_session_opener": codex_opener,
         "claude_session_opener": claude_opener,
         "grok_session_opener": grok_opener,
