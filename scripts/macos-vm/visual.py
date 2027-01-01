@@ -237,6 +237,8 @@ def record(args):
     prompt = ("Use your shell tool to run `sleep 5; cat fixture.txt`. "
               "Then report the exact file contents and say that the task is complete. Do not modify files.")
     argv = [args.provider, prompt]
+    from check import enable_raw_hook_logs
+    enable_raw_hook_logs(Path.home())
     log = Path.home() / f".local/state/sidepulse/agent-monitor/{args.provider}.jsonl"
     offset = log.stat().st_size if log.exists() else 0
     print(f"Recording: {output}\nLeave the agent visible. Pause at approval/question screens for 3 seconds.\n"

@@ -31,7 +31,14 @@ from hook_assertions import command_text, fail_open
 from sidepulse.providers import extract_log_paths_from_command
 from sidepulse import hook as hook_module
 from sidepulse.cli import build_sidepulse_parser, cmd_hook_log
+from sidepulse.audit import read_status_audit_records
 from sidepulse.hook import format_hook_payload, hook_log_main, routed_hook_payload
+from sidepulse.settings import (
+    AgentMonitorSettings,
+    default_settings_path,
+    raw_hook_logging_enabled,
+    save_settings,
+)
 from sidepulse.install import fail_open_command, hook_command
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -80,12 +87,21 @@ class HookIsolationMixin:
         env.start()
         self.addCleanup(env.stop)
 
+    def enable_raw_logging(self):
+        enable_raw_logging(self.home)
 
-def run_hook(provider: str, log_path: Path, payload: str) -> tuple[int, str]:
+
+def enable_raw_logging(home: Path) -> None:
+    save_settings(AgentMonitorSettings(raw_hook_logging_enabled=True), default_settings_path(home))
+
+
+def run_hook(
+    provider: str, log_path: Path, payload: str, event: str | None = None
+) -> tuple[int, str]:
     """Drive hook_log_main with the given stdin, capturing stdout."""
     buffer = io.StringIO()
     with patch.object(sys, "stdin", io.StringIO(payload)), redirect_stdout(buffer):
-        code = hook_log_main(provider, log_path)
+        code = hook_log_main(provider, log_path, event=event)
     return code, buffer.getvalue()
 
 
@@ -124,8 +140,10 @@ class FailOpenTests(HookIsolationMixin, unittest.TestCase):
         Each collaborator is replaced with one that raises, one at a time, so
         a future refactor that lets an exception escape gets caught here.
         """
+        self.enable_raw_logging()
         collaborators = [
             "routed_hook_payload",
+            "raw_hook_logging_enabled",
             "write_hook_line",
             "write_hook_status_audit",
             "hook_event_socket_disabled",
@@ -156,7 +174,8 @@ class FailOpenTests(HookIsolationMixin, unittest.TestCase):
                 run_hook("claude", self.log_path, "{}")
 
     def test_socket_send_failure_still_writes_log(self):
-        """The log is the durable record; a dead status bar must not lose it."""
+        """With raw logging on, a dead status bar must not lose the record."""
+        self.enable_raw_logging()
         with patch.dict(os.environ, {"SIDEPULSE_DISABLE_EVENT_SOCKET": "0"}):
             with patch(
                 "sidepulse.program_transport.submit_status", side_effect=OSError("no listener")
@@ -183,13 +202,146 @@ class StdoutPurityTests(HookIsolationMixin, unittest.TestCase):
                     self.assertEqual("", out, f"hook printed to stdout: {out!r}")
 
     def test_hooks_write_nothing_to_stdout_on_internal_error(self):
+        self.enable_raw_logging()
         with patch.object(hook_module, "write_hook_line", side_effect=RuntimeError("boom")):
             _, out = run_hook("claude", self.log_path, '{"hook_event_name": "Stop"}')
         self.assertEqual("", out)
 
 
+class HookLogPrivacyTests(HookIsolationMixin, unittest.TestCase):
+    """Prompts, replies, and tool data stay off disk unless someone opts in."""
+
+    SECRET = "private-canary"
+    EVENTS = {
+        "SessionStart": {},
+        "UserPromptSubmit": {"prompt": SECRET},
+        "PreToolUse": {"tool_name": "Bash", "tool_input": {"command": SECRET}},
+        "PostToolUse": {"tool_name": "Bash", "tool_response": {"stdout": SECRET}},
+        "PostToolUseFailure": {"tool_name": "Bash", "error": SECRET},
+        "PermissionRequest": {"tool_name": "Bash", "tool_input": {"command": SECRET}},
+        "Notification": {"message": SECRET},
+        "Stop": {"message": SECRET, "last_assistant_message": SECRET},
+    }
+
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home / "state")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def run_events(self, provider):
+        for name, fields in self.EVENTS.items():
+            payload = {"hook_event_name": name, "session_id": "s1", "cwd": "/work/demo", **fields}
+            self.assertEqual(0, run_hook(provider, self.log_path, json.dumps(payload))[0])
+
+    def saved_text(self):
+        return "".join(
+            path.read_text(encoding="utf-8") for path in self.home.rglob("*.jsonl")
+        )
+
+    def test_content_is_not_saved_by_default(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                self.run_events(provider)
+                self.assertNotIn(self.SECRET, self.saved_text())
+        run_hook("claude", self.log_path, f"not json {self.SECRET}")
+        self.assertNotIn(self.SECRET, self.saved_text())
+
+    def test_native_payload_content_is_not_saved_by_default(self):
+        grok = {"sessionId": "s1", "workspaceRoot": "/work/demo"}
+        antigravity = {"conversationId": "s1", "workspacePaths": ["/work/demo"]}
+        cases = (
+            ("grok", None, {**grok, "hookEventName": "user_prompt_submit", "prompt": self.SECRET}),
+            ("grok", None, {**grok, "hookEventName": "notification", "message": self.SECRET}),
+            ("antigravity", "PreInvocation", {**antigravity, "lastUserInput": self.SECRET}),
+            ("antigravity", "PreToolUse", {**antigravity, "toolCall": {
+                "name": "ask_question", "args": {"questions": [{"question": self.SECRET}]}}}),
+            ("antigravity", "PostToolUse", {
+                **antigravity, "toolCall": {"name": "view_file"}, "error": self.SECRET}),
+        )
+        for enabled in (False, True):
+            if enabled:
+                self.enable_raw_logging()
+            for provider, event, payload in cases:
+                with self.subTest(enabled=enabled, provider=provider, event=event):
+                    before = len(read_status_audit_records())
+                    run_hook(provider, self.log_path, json.dumps(payload), event)
+                    self.assertEqual(before + 1, len(read_status_audit_records()))
+                    self.assertEqual(enabled, self.SECRET in self.saved_text())
+
+    def test_custom_config_folder_and_app_settings_must_agree(self):
+        """Hooks see the shell's XDG_CONFIG_HOME; the macOS app doesn't."""
+        on, off = (AgentMonitorSettings(raw_hook_logging_enabled=value) for value in (True, False))
+        app = default_settings_path(self.home)
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / "custom")}):
+            save_settings(on, app)
+            self.assertTrue(raw_hook_logging_enabled())
+            save_settings(on)
+            self.assertTrue(raw_hook_logging_enabled())
+            save_settings(off, app)
+            self.assertFalse(raw_hook_logging_enabled())
+
+    def test_cursor_content_is_not_saved_by_default(self):
+        from sidepulse import cursor_hook
+
+        payload = json.dumps({"conversation_id": "s1", "prompt": self.SECRET})
+        args = ["--event", "beforeSubmitPrompt", "--log", str(self.log_path)]
+        for enabled in (False, True):
+            if enabled:
+                self.enable_raw_logging()
+            with patch.object(sys, "stdin", io.StringIO(payload)), redirect_stdout(io.StringIO()):
+                self.assertEqual(0, cursor_hook.main(args))
+            self.assertEqual(enabled, self.SECRET in self.saved_text())
+
+    def test_decision_log_still_explains_each_event(self):
+        self.run_events("claude")
+        self.assertFalse(self.log_path.exists())
+        records = read_status_audit_records()
+        self.assertEqual(list(self.EVENTS), [record["hook_event"] for record in records])
+        failed = records[4]
+        self.assertEqual(
+            ("s1", "/work/demo", "Bash"),
+            (failed["session_id"], failed["cwd"], failed["tool_name"]),
+        )
+        self.assertTrue(failed["status"])
+        self.assertEqual(("", ""), (failed["message"], failed["raw_preview"]))
+
+    def test_opting_in_saves_content(self):
+        self.enable_raw_logging()
+        self.run_events("claude")
+        self.assertEqual(len(self.EVENTS), len(self.log_path.read_text().splitlines()))
+        self.assertIn(self.SECRET, self.log_path.read_text())
+        self.assertIn(self.SECRET, read_status_audit_records()[1]["raw_preview"])
+
+    def test_unreadable_or_non_boolean_setting_means_off(self):
+        path = default_settings_path()
+        path.parent.mkdir(parents=True)
+        for text in ("not json", "[]", '{"raw_hook_logging_enabled": "true"}'):
+            with self.subTest(text=text):
+                path.write_text(text)
+                self.assertFalse(raw_hook_logging_enabled())
+
+    def test_junie_keeps_only_session_context(self):
+        with patch.object(hook_module, "junie_process_context", return_value=(123, None)):
+            self.run_events("junie")
+            # Junie's Stop payload has no session fields, so they come from the log.
+            run_hook("junie", self.log_path, json.dumps({"hook_event_name": "Stop"}))
+        rows = [json.loads(line) for line in self.log_path.read_text().splitlines()]
+        self.assertEqual(len(self.EVENTS) + 1, len(rows))
+        for row in rows:
+            self.assertLessEqual(set(row), set(hook_module.JUNIE_CONTEXT_FIELDS))
+        self.assertEqual(
+            ("s1", "/work/demo", 123),
+            (rows[-1]["session_id"], rows[-1]["cwd"], rows[-1]["sidepulse_junie_process_id"]),
+        )
+
+
 class HappyPathTests(HookIsolationMixin, unittest.TestCase):
     """Fail-open is worthless if the hook never succeeds at anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_raw_logging()
 
     def test_valid_payload_is_appended_as_jsonl(self):
         payload = json.dumps({"hook_event_name": "Stop", "session_id": "s1"})
@@ -286,6 +438,7 @@ class EntryPointSubprocessTests(unittest.TestCase):
         )
 
     def test_entry_points_log_and_exit_zero(self):
+        enable_raw_logging(self.home)
         for relative in self.ENTRY_POINTS:
             with self.subTest(entry_point=relative):
                 log_path = self.home / f"{relative.replace('/', '_')}.jsonl"
@@ -343,6 +496,7 @@ class EntryPointSubprocessTests(unittest.TestCase):
         exactly the missing-framework situation that motivated these tests.
         Logging must keep working regardless.
         """
+        enable_raw_logging(self.home)
         log_path = self.home / "no-gui.jsonl"
         blocker = self.home / "run_with_gui_blocked.py"
         blocker.write_text(
@@ -367,6 +521,7 @@ class EntryPointSubprocessTests(unittest.TestCase):
         env = {
             **os.environ,
             "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
             "SIDEPULSE_DISABLE_EVENT_SOCKET": "1",
         }
         env.pop("PYTHONPATH", None)
@@ -397,12 +552,14 @@ class EntryPointSubprocessTests(unittest.TestCase):
     CLI_ROUTES = (["hook-log"],)
 
     def test_cli_hook_log_subcommand_matches_entry_point(self):
+        enable_raw_logging(self.home)
         for index, route in enumerate(self.CLI_ROUTES):
             with self.subTest(route=" ".join(route)):
                 log_path = self.home / f"cli-{index}.jsonl"
                 env = {
                     **os.environ,
                     "HOME": str(self.home),
+                    "XDG_CONFIG_HOME": str(self.home / ".config"),
                     "SIDEPULSE_DISABLE_EVENT_SOCKET": "1",
                 }
                 result = subprocess.run(
@@ -476,6 +633,7 @@ class InstalledCommandTests(unittest.TestCase):
         )
 
     def test_installed_command_actually_logs(self):
+        enable_raw_logging(self.home)
         log_path = self.home / "installed.jsonl"
         command = hook_command("claude", log_path)
         result = subprocess.run(
@@ -485,7 +643,12 @@ class InstalledCommandTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=30,
-            env={**os.environ, "SIDEPULSE_DISABLE_EVENT_SOCKET": "1"},
+            env={
+                **os.environ,
+                "HOME": str(self.home),
+                "XDG_CONFIG_HOME": str(self.home / ".config"),
+                "SIDEPULSE_DISABLE_EVENT_SOCKET": "1",
+            },
         )
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertTrue(log_path.exists(), "installed hook command wrote nothing")

@@ -12,6 +12,19 @@ from .collector import StatusMetadata, project_dir_from_event, status_from_event
 from .text_utils import read_recent_lines
 from .origin import annotate_payload_with_origin
 from .providers import detect_log_path, infer_provider_from_payload, parse_log_line
+from .settings import raw_hook_logging_enabled
+
+
+# Junie omits session fields from some hooks, and opening a Junie session needs
+# its process ID. Both are recovered from junie.jsonl, so these always get saved.
+JUNIE_CONTEXT_FIELDS = (
+    "logged_at",
+    "hook_event_name",
+    "session_id",
+    "cwd",
+    "project_path",
+    "sidepulse_junie_process_id",
+)
 
 
 def format_hook_payload(
@@ -49,6 +62,24 @@ def write_hook_line(log_path: Path, line: dict[str, Any]) -> None:
         handle.write(json.dumps(line, separators=(",", ":"), ensure_ascii=False) + "\n")
 
 
+def write_hook_logs(provider: str, log_path: Path, line: dict[str, Any]) -> None:
+    """Record a hook event, leaving out its content unless raw logging is on."""
+    raw = raw_hook_logging_enabled()
+    try:
+        if raw:
+            write_hook_line(log_path, line)
+        elif provider == "junie":
+            write_hook_line(
+                log_path, {key: line[key] for key in JUNIE_CONTEXT_FIELDS if key in line}
+            )
+    except Exception:
+        pass
+    try:
+        write_hook_status_audit(provider, line, include_content=raw)
+    except Exception:
+        pass
+
+
 def write_hook_payload(provider: str, log_path: Path, payload_text: str) -> None:
     line = format_hook_payload(provider, payload_text)
     write_hook_line(log_path, line)
@@ -83,7 +114,12 @@ def infer_provider_from_hook_line(provider: str, line: dict[str, Any]) -> str:
     return provider
 
 
-def write_hook_status_audit(provider: str, line: dict[str, Any]) -> None:
+def write_hook_status_audit(
+    provider: str,
+    line: dict[str, Any],
+    *,
+    include_content: bool = False,
+) -> None:
     try:
         record = parse_log_line(
             provider,
@@ -91,8 +127,16 @@ def write_hook_status_audit(provider: str, line: dict[str, Any]) -> None:
         )
         if record is None:
             return
-        metadata = StatusMetadata(cwd=project_dir_from_event(record), title=title_from_event(record))
-        append_status_audit_record(record, status_from_event(record, metadata))
+        metadata = StatusMetadata(
+            cwd=project_dir_from_event(record),
+            # Titles can come from the prompt.
+            title=title_from_event(record) if include_content else None,
+        )
+        append_status_audit_record(
+            record,
+            status_from_event(record, metadata),
+            include_content=include_content,
+        )
     except Exception:
         pass
 
@@ -217,14 +261,7 @@ def hook_log_main(provider: str, log_path: Path, event: str | None = None) -> in
             log_path,
             payload_text,
         )
-        try:
-            write_hook_line(actual_log_path, line)
-        except Exception:
-            pass
-        try:
-            write_hook_status_audit(actual_provider, line)
-        except Exception:
-            pass
+        write_hook_logs(actual_provider, actual_log_path, line)
         try:
             if not hook_event_socket_disabled():
                 from .program_adapter import hook_report

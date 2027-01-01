@@ -21,6 +21,13 @@ check = load("check")
 host = load("host")
 
 
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path, monkeypatch):
+    """The harness turns on raw hook logs; never do that to the developer's settings."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+
 @pytest.mark.parametrize("status", ["started", "suspended"])
 def test_clone_rejects_non_stopped_source(tmp_path, monkeypatch, status):
     monkeypatch.setattr(host, "utm_inventory", lambda: [dict(uuid="source", name="Clean", status=status)])

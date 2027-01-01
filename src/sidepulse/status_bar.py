@@ -984,6 +984,17 @@ class StatusBarController(NSObject):
         self.refresh_(None)
 
     @objc.IBAction
+    def setRawHookLogging_(self, sender):
+        settings = self.settings.with_raw_hook_logging(checkbox_is_on(sender))
+        try:
+            save_settings(settings)
+        except OSError as exc:
+            self.set_settings_message(f"Could not save the debug log setting: {exc}")
+            set_checkbox_state(sender, self.settings.raw_hook_logging_enabled)
+            return
+        self.settings = settings
+
+    @objc.IBAction
     def openSetup_(self, _sender):
         self.show_setup_window()
 
@@ -1852,6 +1863,10 @@ class StatusBarController(NSObject):
         set_field_value(
             self.settings_fields.get("debug_log_status"),
             debug_log_status_text(),
+        )
+        set_checkbox_state(
+            self.settings_buttons.get("raw_hook_logging"),
+            self.settings.raw_hook_logging_enabled,
         )
         set_checkbox_state(
             self.settings_buttons.get("codex_transcripts"),
@@ -4826,14 +4841,20 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     debug_log_status = add_label(diagnostics_tab, "", 32, 360, 588, 22)
     add_button(diagnostics_tab, "Export CSV", 32, 318, 110, 28, target, "exportDebugCsv:")
     add_button(diagnostics_tab, "Export HTML", 152, 318, 120, 28, target, "exportDebugHtml:")
-    add_separator(diagnostics_tab, 24, 280, tab_width - 48)
-    add_label(diagnostics_tab, "Settings File", 24, 246, 240, 24)
-    settings_path = add_label(diagnostics_tab, "", 32, 208, 588, 22)
-    add_separator(diagnostics_tab, 24, 190, tab_width - 48)
-    add_label(diagnostics_tab, "T3 Code", 24, 156, 240, 24)
-    t3code_diagnostics_status = add_label(diagnostics_tab, "", 32, 124, 588, 22)
-    t3code_log_directory = add_label(diagnostics_tab, "", 32, 96, 588, 22)
-    t3code_links = add_label(diagnostics_tab, "", 32, 68, 588, 22)
+    raw_hook_logging = add_checkbox(
+        diagnostics_tab, "Save prompts and tool output in debug logs", 32, 286, 420, 24,
+        target, "setRawHookLogging:",
+    )
+    add_label(diagnostics_tab, "Can include source code and passwords. Leave off unless you're debugging.",
+              32, 258, 588, 22)
+    add_separator(diagnostics_tab, 24, 250, tab_width - 48)
+    add_label(diagnostics_tab, "Settings File", 24, 216, 240, 24)
+    settings_path = add_label(diagnostics_tab, "", 32, 178, 588, 22)
+    add_separator(diagnostics_tab, 24, 160, tab_width - 48)
+    add_label(diagnostics_tab, "T3 Code", 24, 126, 240, 24)
+    t3code_diagnostics_status = add_label(diagnostics_tab, "", 32, 94, 588, 22)
+    t3code_log_directory = add_label(diagnostics_tab, "", 32, 66, 588, 22)
+    t3code_links = add_label(diagnostics_tab, "", 32, 38, 588, 22)
 
     message = add_label(content, "", 24, 12, width - 48, 22)
 
@@ -4881,6 +4902,7 @@ def build_settings_window(target: StatusBarController) -> NSWindow:
     target.settings_buttons = {
         "show_menu_bar_icon": show_menu_bar_icon,
         "hide_sessions_on_exit": hide_sessions_on_exit,
+        "raw_hook_logging": raw_hook_logging,
         "codex_transcripts": codex_transcripts,
         "claude_transcripts": claude_transcripts,
         "battery_power_preview": battery_power_preview,

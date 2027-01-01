@@ -6570,6 +6570,9 @@ class AgentMonitorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             log = base / "grok.jsonl"
+            save_settings(
+                AgentMonitorSettings(raw_hook_logging_enabled=True), default_settings_path(base)
+            )
             payload = b'{"hookEventName":"pre_tool_use","sessionId":"legacy"}'
             root = Path(__file__).resolve().parents[1]
             for script in (
@@ -6586,7 +6589,12 @@ class AgentMonitorTests(unittest.TestCase):
                         str(log),
                     ],
                     input=payload,
-                    env={**os.environ, "SIDEPULSE_DISABLE_EVENT_SOCKET": "1"},
+                    env={
+                        **os.environ,
+                        "HOME": str(base),
+                        "XDG_CONFIG_HOME": str(base / ".config"),
+                        "SIDEPULSE_DISABLE_EVENT_SOCKET": "1",
+                    },
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     check=False,

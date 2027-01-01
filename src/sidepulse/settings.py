@@ -400,6 +400,7 @@ class AgentMonitorSettings:
     custom_terminal_path: str = ""
     session_timeout_seconds: float = DEFAULT_SESSION_TIMEOUT_SECONDS
     hide_sessions_on_exit: bool = False
+    raw_hook_logging_enabled: bool = False
     t3code_enabled: bool = False
     chatgpt_cloud_enabled: bool = True
     sleep_prevention_min_battery_percent: float = DEFAULT_SLEEP_PREVENTION_MIN_BATTERY_PERCENT
@@ -871,6 +872,9 @@ class AgentMonitorSettings:
     def with_hide_sessions_on_exit(self, enabled: bool) -> "AgentMonitorSettings":
         return replace(self, hide_sessions_on_exit=enabled)
 
+    def with_raw_hook_logging(self, enabled: bool) -> "AgentMonitorSettings":
+        return replace(self, raw_hook_logging_enabled=bool(enabled))
+
     def with_session_timeout(self, seconds: float) -> "AgentMonitorSettings":
         return replace(self, session_timeout_seconds=normalize_seconds_setting(seconds))
 
@@ -917,6 +921,7 @@ class AgentMonitorSettings:
                 "session_timeout_seconds": self.session_timeout_seconds,
                 "hide_sessions_on_exit": self.hide_sessions_on_exit,
             },
+            "raw_hook_logging_enabled": self.raw_hook_logging_enabled,
             "sleep_prevention": {
                 "min_battery_percent": self.sleep_prevention_min_battery_percent,
             },
@@ -1093,6 +1098,7 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
         custom_terminal_path=_string_setting(terminal.get("custom_path")),
         session_timeout_seconds=session_timeout,
         hide_sessions_on_exit=_bool_setting(agent_list.get("hide_sessions_on_exit"), False),
+        raw_hook_logging_enabled=_bool_setting(data.get("raw_hook_logging_enabled"), False),
         t3code_enabled=_bool_setting(data.get("t3code_enabled"), False),
         chatgpt_cloud_enabled=_bool_setting(data.get("chatgpt_cloud_enabled"), True),
         sleep_prevention_min_battery_percent=normalize_percent_setting(
@@ -1112,6 +1118,28 @@ def load_settings(path: Path | None = None) -> AgentMonitorSettings:
         ),
         setup_screen_completed=_bool_setting(data.get("setup_screen_completed"), False),
     )
+
+
+def raw_hook_logging_enabled() -> bool:
+    """Whether hooks may store prompts, replies, and tool data on disk.
+
+    Runs in every hook process, so it reads one key instead of loading all
+    settings. Hooks see the shell's XDG_CONFIG_HOME but the macOS app doesn't, so
+    check both places. Logging needs a yes from one and no objection from the other.
+    """
+    enabled = False
+    try:
+        for path in dict.fromkeys((default_settings_path(), default_settings_path(Path.home()))):
+            if not path.exists():
+                continue
+            value = json.loads(path.read_text(encoding="utf-8")).get("raw_hook_logging_enabled")
+            if value is True:
+                enabled = True
+            elif value is not None:
+                return False
+    except Exception:
+        return False
+    return enabled
 
 
 def save_settings(
