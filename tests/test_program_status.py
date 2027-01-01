@@ -238,7 +238,7 @@ def test_cursor_entrypoint_only_submits_individual_osc_json(store, tmp_path, una
     from sidepulse.cursor_hook import main
     payload = {'conversation_id': 'cursor-session', 'tool_name': 'shell', 'error_message': 'tool failed'}
     output = io.StringIO()
-    with patch('sys.stdin', io.StringIO(json.dumps(payload))), redirect_stdout(output), patch('sidepulse.program_transport.submit_status', side_effect=OSError('offline') if unavailable else lambda report, **kw: store.submit(report)) as submit, patch('sidepulse.cursor_hook.write_hook_status_audit'):
+    with patch('sys.stdin', io.StringIO(json.dumps(payload))), redirect_stdout(output), patch('sidepulse.program_transport.submit_status', side_effect=OSError('offline') if unavailable else lambda report, **kw: store.submit(report)) as submit, patch('sidepulse.cursor_hook.write_hook_logs'):
         assert main(['--event', 'postToolUseFailure', '--log', str(tmp_path / 'cursor.jsonl')]) == 0
     assert output.getvalue() == '{}\n'
     assert submit.call_args.args[0]['type'] == 'program_status'

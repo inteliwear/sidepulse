@@ -68,6 +68,7 @@ def record(args):
     guest.guard()
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / 'screens').mkdir()
+    guest.common.enable_raw_hook_logs(Path.home())
     hook = Path.home() / f'.local/state/sidepulse/agent-monitor/{args.provider}.jsonl'
     offset = hook.stat().st_size if hook.exists() else 0
     data = {'schema': 1, 'run_id': uuid.uuid4().hex, 'provider': args.provider,

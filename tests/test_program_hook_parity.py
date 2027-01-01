@@ -215,7 +215,9 @@ def test_codex_composer_prediction_is_cleared_and_stays_hidden(runtime, tmp_path
 
 
 @pytest.mark.parametrize('failure', [None, 'adapter', 'persistence'])
-def test_hook_only_submits_osc_json_even_on_failure(tmp_path, failure):
+def test_hook_only_submits_osc_json_even_on_failure(tmp_path, monkeypatch, failure):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     from sidepulse.hook import hook_log_main
     import sidepulse.hook as hook
     payload = {'hook_event_name': 'Stop', 'session_id': 'session'}
@@ -227,7 +229,7 @@ def test_hook_only_submits_osc_json_even_on_failure(tmp_path, failure):
         assert submit.call_args.args[0]['type'] == 'program_status'
         assert submit.call_args.args[0]['status']['state'] == 'done'
     assert not hasattr(hook, 'send_hook_event')
-    assert (tmp_path / 'events.jsonl').exists()  # Diagnostics only.
+    assert not (tmp_path / 'events.jsonl').exists()  # Raw logging is opt-in.
 
 
 def test_raw_hook_history_cannot_override_accounted_state(runtime):

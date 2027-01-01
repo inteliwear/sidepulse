@@ -707,12 +707,26 @@ append `event-status.jsonl`, a compact decision log that records each hook event
 and the SidePulse status it produced for debugging/export. The app does not
 rescan historical logs or transcripts on every refresh.
 
+By default, hooks don't save prompts, replies, tool input, or tool output. The
+decision log keeps the time, provider, event, status, session ID, working
+directory, and tool name. `junie.jsonl` keeps only the session details needed to
+track and reopen Junie sessions; the other provider logs aren't written.
+
+To save full hook payloads while debugging, turn on **Settings... → Diagnostics →
+Save prompts and tool output in debug logs**, or set `"raw_hook_logging_enabled": true`
+in `settings.json`. It applies to the next hook event. If `XDG_CONFIG_HOME` is set
+and `~/.config` also has a SidePulse settings file, `false` in either one keeps it off. These logs can contain
+source code and credentials, and nothing removes them automatically. Turning the
+setting off stops new content but keeps existing files. To delete logs saved
+earlier, including by older versions, remove the provider logs listed below and
+`event-status.jsonl`.
+
 The package can also mirror the aggregate state to a mounted SidePulse Pro or
 SidePulse Dot by writing the current LED program to `LEDS.LED`.
 
 The monitor currently supports:
 
-| Provider | Config | Detected log |
+| Provider | Config | Raw log, when enabled |
 | --- | --- | --- |
 | Codex | `~/.codex/config.toml` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/codex.jsonl` |
 | Claude | `~/.claude/settings.json` | `${XDG_STATE_HOME:-~/.local/state}/sidepulse/agent-monitor/claude.jsonl` |
@@ -732,7 +746,7 @@ echo "Thanks, I received it." | sidepulse-reply --json
 
 The model runs locally and uses deterministic greedy decoding. To benchmark the
 canonical labeled examples plus recent assistant messages collected in the
-SidePulse decision log:
+SidePulse decision log while raw logging was on:
 
 ```sh
 python3 examples/benchmark_reply_classifier.py --warm-runs 20 --log-examples 12
@@ -749,7 +763,8 @@ The resulting `data/reply_expectation.jsonl` records `label`, `source`, `split`,
 and `category`. Human-collected examples are kept in the test split and synthetic
 examples are explicitly marked so evaluation can report them separately.
 
-For explicit offline log diagnostics, the file-based analyzer can read local transcripts:
+For explicit offline log diagnostics, the file-based analyzer can read raw provider
+logs and local transcripts:
 
 - Codex: `~/.codex/sessions/**/*.jsonl`
 - Claude: `~/.claude/projects/**/*.jsonl`

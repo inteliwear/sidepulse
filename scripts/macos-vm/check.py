@@ -67,6 +67,16 @@ def installed_commands(provider, home):
     return result
 
 
+def enable_raw_hook_logs(home):
+    """Hooks save full payloads only when asked; the harness uses them as evidence."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    path = config / "sidepulse/agent-monitor/settings.json"
+    data = json.loads(path.read_text()) if path.exists() else {}
+    if data.get("raw_hook_logging_enabled") is not True:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**data, "raw_hook_logging_enabled": True}, indent=2) + "\n")
+
+
 def read_records(path, offset=0):
     if not path.exists():
         return []
@@ -208,6 +218,7 @@ class Harness:
         commands = installed_commands(provider, self.home)
         session = "vm-replay-" + uuid.uuid4().hex
         evidence = []
+        enable_raw_hook_logs(self.home)
         log = self.state / f"{provider}.jsonl"
         offset = log.stat().st_size if log.exists() else 0
         try:
@@ -295,6 +306,7 @@ class Harness:
         argv = (["claude", "-p", prompt, "--allowedTools", "Bash(sleep 2; cat fixture.txt)",
                  "--max-turns", "3", "--output-format", "json"] if provider == "claude" else
                 ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--json", prompt])
+        enable_raw_hook_logs(self.home)
         log = self.state / f"{provider}.jsonl"
         offset = log.stat().st_size if log.exists() else 0
         snapshots = []

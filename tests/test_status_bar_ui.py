@@ -359,6 +359,15 @@ class AdvancedAutosaveTests(StatusBarTestCase):
         checkbox.performClick_(None)
         self.assertFalse(self.saved[-1].hide_sessions_on_exit)
 
+    def test_raw_hook_logging_is_off_by_default_and_saves(self):
+        checkbox = self.target.settings_buttons["raw_hook_logging"]
+        self.assertFalse(sb.AgentMonitorSettings().raw_hook_logging_enabled)
+        self.assertEqual(checkbox.state(), sb.NSOffState)
+        checkbox.performClick_(None)
+        self.assertTrue(self.saved[-1].raw_hook_logging_enabled)
+        checkbox.performClick_(None)
+        self.assertFalse(self.saved[-1].raw_hook_logging_enabled)
+
     def test_dark_hours_tab_saves_times_start_days_and_alerts(self):
         self.tabs.selectTabViewItemWithIdentifier_("dark_hours")
         controls = self.target.settings_fields["dark_hours"]

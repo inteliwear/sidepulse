@@ -62,6 +62,11 @@ def run(args):
     from sidepulse.providers import detect_log_path
     from sidepulse.program_transport import daemon_command
     from sidepulse.terminal_wrap import run_wrapped
+    # Raw hook logs are this run's evidence. Edit the file directly so older installs work too.
+    settings = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'sidepulse/agent-monitor/settings.json'
+    saved = json.loads(settings.read_text(encoding='utf-8')) if settings.exists() else {}
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({**saved, 'raw_hook_logging_enabled': True}, indent=2) + '\n', encoding='utf-8')
     hook = detect_log_path(args.provider)
     offset = hook.stat().st_size if hook.exists() else 0
     version = subprocess.check_output([str(args.agent), '--version'], text=True, timeout=20).strip()

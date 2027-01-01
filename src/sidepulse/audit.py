@@ -48,6 +48,7 @@ def append_status_audit_record(
     status: AgentStatus | None,
     *,
     path: Path | None = None,
+    include_content: bool = False,
 ) -> None:
     target = path or default_status_audit_log_path()
     try:
@@ -55,7 +56,7 @@ def append_status_audit_record(
         with target.open("a", encoding="utf-8") as handle:
             handle.write(
                 json.dumps(
-                    status_audit_record(event, status),
+                    status_audit_record(event, status, include_content=include_content),
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
@@ -151,7 +152,17 @@ def status_history_record(
     }
 
 
-def status_audit_record(event: HookEvent, status: AgentStatus | None) -> dict[str, str]:
+def status_audit_record(
+    event: HookEvent,
+    status: AgentStatus | None,
+    *,
+    include_content: bool = False,
+) -> dict[str, str]:
+    """Describe one decision. Prompts, replies, and tool data need include_content."""
+    message = raw_preview = ""
+    if include_content:
+        message = truncate_preview(event.message or raw_message(event.raw), MESSAGE_PREVIEW_LIMIT)
+        raw_preview = truncate_preview(json_preview(event.raw), RAW_PREVIEW_LIMIT)
     return {
         "audited_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "logged_at": event.logged_at.isoformat(),
@@ -165,8 +176,8 @@ def status_audit_record(event: HookEvent, status: AgentStatus | None) -> dict[st
         "agent_id": event.status_key,
         "cwd": event.cwd or "",
         "tool_name": event.tool_name or "",
-        "message": truncate_preview(event.message or raw_message(event.raw), MESSAGE_PREVIEW_LIMIT),
-        "raw_preview": truncate_preview(json_preview(event.raw), RAW_PREVIEW_LIMIT),
+        "message": message,
+        "raw_preview": raw_preview,
     }
 
 

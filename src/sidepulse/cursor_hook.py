@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .hook import routed_hook_payload, write_hook_line, write_hook_status_audit
+from .hook import routed_hook_payload, write_hook_logs
 
 
 EVENT_ALIASES = {
@@ -89,14 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             args.log.expanduser(),
             json.dumps(normalized, separators=(",", ":"), ensure_ascii=False),
         )
-        try:
-            write_hook_line(log_path, line)
-        except Exception:
-            pass
-        try:
-            write_hook_status_audit(provider, line)
-        except Exception:
-            pass
+        write_hook_logs(provider, log_path, line)
         try:
             from .program_adapter import hook_report
             from .program_transport import submit_status
